@@ -1200,7 +1200,7 @@ A_PAGE = 15
 
 
 async def uploader_views(day) -> list[dict]:
-    """Views of each uploader for the links successfully checked on `day`, most views first."""
+    """Views of each uploader for the links successfully checked on `day`, sorted A to Z."""
     start_dt = datetime(day.year, day.month, day.day, tzinfo=TZ)
     start, end = start_dt.timestamp(), (start_dt + timedelta(days=1)).timestamp()
     rows = await db_fetchall(
@@ -1231,7 +1231,7 @@ async def uploader_views(day) -> list[dict]:
         p["links"] += 1
         p["views"] += v
         p["gain"] += v - base[lid]
-    return sorted(people.values(), key=lambda p: (-p["views"], p["name"]))
+    return sorted(people.values(), key=lambda p: (p["name"] == "Unknown", p["name"].casefold()))
 
 
 def analysis_menu() -> InlineKeyboardMarkup:
