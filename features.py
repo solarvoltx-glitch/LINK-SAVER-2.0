@@ -217,9 +217,10 @@ async def init_db():
     await db_execute("CREATE INDEX IF NOT EXISTS idx_checks_link ON link_checks(link_id, checked_at)")
     await db_execute("CREATE INDEX IF NOT EXISTS idx_checks_time ON link_checks(checked_at)")
 
-    for table in ("links", "link_checks"):
+    for table, column in (("links", "uploader TEXT"), ("link_checks", "uploader TEXT"),
+                          ("link_checks", "checking_date DATE"), ("link_checks", "checking_time TIME")):
         try:
-            await db_execute(f"ALTER TABLE {table} ADD COLUMN {'IF NOT EXISTS ' if IS_PG else ''}uploader TEXT")
+            await db_execute(f"ALTER TABLE {table} ADD COLUMN {'IF NOT EXISTS ' if IS_PG else ''}{column}")
         except Exception:
             pass  # SQLite: the column already exists
 
@@ -1200,34 +1201,35 @@ A_PAGE = 15
 
 
 async def uploader_views(day) -> list[dict]:
-    """Views of each uploader for the links successfully checked on `day`, sorted A to Z."""
-    start_dt = datetime(day.year, day.month, day.day, tzinfo=TZ)
-    start, end = start_dt.timestamp(), (start_dt + timedelta(days=1)).timestamp()
+    """Views of each uploader for `day`, based only on checking_date and checking_time."""
+    iso = day.isoformat()
+    # successful checks up to this day, oldest first, for links that were checked on this day
     rows = await db_fetchall(
-        "SELECT c.link_id, c.views, COALESCE(NULLIF(c.uploader, ''), NULLIF(l.uploader, '')) AS uploader "
+        "SELECT c.link_id, c.views, CAST(c.checking_date AS TEXT) AS d, "
+        "CAST(c.checking_time AS TEXT) AS t, "
+        "COALESCE(NULLIF(c.uploader, ''), NULLIF(l.uploader, '')) AS uploader "
         "FROM link_checks c JOIN links l ON l.id = c.link_id "
-        "WHERE c.status='done' AND c.checked_at>=? AND c.checked_at<? ORDER BY c.checked_at, c.id", start, end)
-    # the last check of each link before this day, used to work out the views gained
-    before = await db_fetchall(
-        "SELECT c.link_id, c.views FROM link_checks c JOIN ("
-        "SELECT link_id, MAX(checked_at) t FROM link_checks WHERE status='done' AND checked_at<? "
-        "AND link_id IN (SELECT link_id FROM link_checks WHERE status='done' AND checked_at>=? AND checked_at<?) "
-        "GROUP BY link_id) p ON p.link_id = c.link_id AND p.t = c.checked_at WHERE c.status='done'",
-        start, start, end)
-    base = {r["link_id"]: views_num(r["views"]) for r in before}
+        "WHERE c.status='done' AND CAST(c.checking_date AS TEXT)<=? AND c.link_id IN "
+        "(SELECT link_id FROM link_checks WHERE status='done' AND CAST(checking_date AS TEXT)=?) "
+        "ORDER BY d, COALESCE(CAST(c.checking_time AS TEXT), ''), c.id", iso, iso)
 
-    latest: dict = {}
+    base: dict = {}    # last views before this day, or else the first views of this day
+    latest: dict = {}  # last check of this day
     for r in rows:
         v = views_num(r["views"])
         if v is None:
             continue
-        if base.get(r["link_id"]) is None:
-            base[r["link_id"]] = v  # no earlier check: count from the first check of the day
-        latest[r["link_id"]] = (r["uploader"] or "Unknown", v)
+        lid = r["link_id"]
+        if r["d"] < iso:
+            base[lid] = v
+        else:
+            base.setdefault(lid, v)
+            latest[lid] = (r["uploader"] or "Unknown", v, (r["t"] or "")[:5])
 
     people: dict = {}
-    for lid, (name, v) in latest.items():
-        p = people.setdefault(name, {"name": name, "links": 0, "views": 0, "gain": 0})
+    for lid, (name, v, at) in latest.items():
+        p = people.setdefault(name, {"name": name, "links": 0, "views": 0, "gain": 0, "time": at})
+        p["time"] = max(p["time"], at)
         p["links"] += 1
         p["views"] += v
         p["gain"] += v - base[lid]
@@ -1277,7 +1279,7 @@ async def analysis_day_view(day_text: str, page: int) -> tuple[str, InlineKeyboa
                   f"(<b>{sum(p['gain'] for p in people):+,}</b> gained)", ""]
         for i, p in enumerate(people[page * A_PAGE:(page + 1) * A_PAGE], page * A_PAGE + 1):
             lines.append(f"{i}. <b>{escape(short(p['name'], 40))}</b>\n"
-                         f"    👁 {p['views']:,} ({p['gain']:+,}) · 🔗 {p['links']}")
+                         f"    👁 {p['views']:,} ({p['gain']:+,}) · 🔗 {p['links']} · 🕒 {p['time'] or '—'}")
 
     rows = []
     if pages > 1:
@@ -1302,6 +1304,8 @@ async def analysis_title() -> str:
         people = await uploader_views(day)
         lines.append(f"{icon} {name} total views: <b>{sum(p['views'] for p in people):,}</b> "
                      f"({sum(p['gain'] for p in people):+,} gained)")
+        if people:
+            lines.append(f"      🕒 last checked {max(p['time'] for p in people) or '—'}")
     lines += ["", "Views per uploader. Choose a date."]
     return "\n".join(lines)
 
