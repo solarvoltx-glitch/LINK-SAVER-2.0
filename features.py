@@ -1295,9 +1295,20 @@ async def analysis_day_view(day_text: str, page: int) -> tuple[str, InlineKeyboa
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+async def analysis_title() -> str:
+    today = datetime.now(TZ).date()
+    lines = ["<b>📈 Detailed analysis</b>", ""]
+    for icon, name, day in (("📅", "Today", today), ("🗓", "Yesterday", today - timedelta(days=1))):
+        people = await uploader_views(day)
+        lines.append(f"{icon} {name} total views: <b>{sum(p['views'] for p in people):,}</b> "
+                     f"({sum(p['gain'] for p in people):+,} gained)")
+    lines += ["", "Views per uploader. Choose a date."]
+    return "\n".join(lines)
+
+
 @router.callback_query(F.data == "a:menu", IsAdmin())
 async def cb_a_menu(cb: CallbackQuery):
-    await edit(cb, "<b>📈 Detailed analysis</b>\nViews per uploader. Choose a date.", analysis_menu())
+    await edit(cb, await analysis_title(), analysis_menu())
     await cb.answer()
 
 
