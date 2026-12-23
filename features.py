@@ -217,6 +217,12 @@ async def init_db():
     await db_execute("CREATE INDEX IF NOT EXISTS idx_checks_link ON link_checks(link_id, checked_at)")
     await db_execute("CREATE INDEX IF NOT EXISTS idx_checks_time ON link_checks(checked_at)")
 
+    for table in ("links", "link_checks"):
+        try:
+            await db_execute(f"ALTER TABLE {table} ADD COLUMN {'IF NOT EXISTS ' if IS_PG else ''}uploader TEXT")
+        except Exception:
+            pass  # SQLite: the column already exists
+
     # Link health checks done by the bot itself (kept apart from link_checks).
     await db_execute(
         f"""CREATE TABLE IF NOT EXISTS link_health (
@@ -619,6 +625,7 @@ async def panel() -> tuple[str, InlineKeyboardMarkup]:
         [btn("🧩 Link rules", "r:menu"), btn("📚 Saved links", "l:menu")],
         [btn("🔍 Check status", "c:menu"), btn("🩺 Link health", "h:day:today")],
         [btn("📊 Stats", "s:menu"), btn("⚙️ Settings", "cfg:menu")],
+        [btn("📈 Detailed analysis", "a:menu")],
         [btn("🔄 Refresh", "home")],
     )
     return text, kb
@@ -1186,6 +1193,126 @@ async def cb_h_run(cb: CallbackQuery):
         ok, bad = await run_health_check()
     text, kb = await health_view("today")
     await cb.message.answer(f"✅ Check finished: {ok} working, {bad} broken.\n\n{text}", reply_markup=kb)
+
+
+# ───────────────────────── Detailed analysis (views per uploader per day) ─────────────────────────
+A_PAGE = 15
+
+
+async def uploader_views(day) -> list[dict]:
+    """Views of each uploader for the links successfully checked on `day`, most views first."""
+    start_dt = datetime(day.year, day.month, day.day, tzinfo=TZ)
+    start, end = start_dt.timestamp(), (start_dt + timedelta(days=1)).timestamp()
+    rows = await db_fetchall(
+        "SELECT c.link_id, c.views, COALESCE(NULLIF(c.uploader, ''), NULLIF(l.uploader, '')) AS uploader "
+        "FROM link_checks c JOIN links l ON l.id = c.link_id "
+        "WHERE c.status='done' AND c.checked_at>=? AND c.checked_at<? ORDER BY c.checked_at, c.id", start, end)
+    # the last check of each link before this day, used to work out the views gained
+    before = await db_fetchall(
+        "SELECT c.link_id, c.views FROM link_checks c JOIN ("
+        "SELECT link_id, MAX(checked_at) t FROM link_checks WHERE status='done' AND checked_at<? "
+        "AND link_id IN (SELECT link_id FROM link_checks WHERE status='done' AND checked_at>=? AND checked_at<?) "
+        "GROUP BY link_id) p ON p.link_id = c.link_id AND p.t = c.checked_at WHERE c.status='done'",
+        start, start, end)
+    base = {r["link_id"]: views_num(r["views"]) for r in before}
+
+    latest: dict = {}
+    for r in rows:
+        v = views_num(r["views"])
+        if v is None:
+            continue
+        if base.get(r["link_id"]) is None:
+            base[r["link_id"]] = v  # no earlier check: count from the first check of the day
+        latest[r["link_id"]] = (r["uploader"] or "Unknown", v)
+
+    people: dict = {}
+    for lid, (name, v) in latest.items():
+        p = people.setdefault(name, {"name": name, "links": 0, "views": 0, "gain": 0})
+        p["links"] += 1
+        p["views"] += v
+        p["gain"] += v - base[lid]
+    return sorted(people.values(), key=lambda p: (-p["views"], p["name"]))
+
+
+def analysis_menu() -> InlineKeyboardMarkup:
+    today = datetime.now(TZ).date()
+    return kb_of(
+        [btn("📅 Today", f"a:day:{today}:0"), btn("🗓 Yesterday", f"a:day:{today - timedelta(days=1)}:0")],
+        [btn("🔎 Pick a date", f"a:cal:{today:%Y-%m}")],
+        [HOME_BTN],
+    )
+
+
+def calendar_kb(month_text: str) -> InlineKeyboardMarkup:
+    today = datetime.now(TZ).date()
+    first = datetime.strptime(month_text, "%Y-%m").date()
+    next_first = (first + timedelta(days=32)).replace(day=1)
+    prev_first = (first - timedelta(days=1)).replace(day=1)
+    nav = [btn("◀️", f"a:cal:{prev_first:%Y-%m}"), btn(f"{first:%B %Y}", "noop")]
+    if next_first <= today:
+        nav.append(btn("▶️", f"a:cal:{next_first:%Y-%m}"))
+    cells = [btn(" ", "noop") for _ in range(first.weekday())]
+    for n in range((next_first - first).days):
+        d = first + timedelta(days=n)
+        cells.append(btn(str(d.day), f"a:day:{d}:0") if d <= today else btn("·", "noop"))
+    cells += [btn(" ", "noop") for _ in range(-len(cells) % 7)]
+    rows = [nav, [btn(x, "noop") for x in ("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")]]
+    rows += [cells[i:i + 7] for i in range(0, len(cells), 7)]
+    rows.append([btn("⬅️ Back", "a:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def analysis_day_view(day_text: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
+    day = datetime.strptime(day_text, "%Y-%m-%d").date()
+    today = datetime.now(TZ).date()
+    people = await uploader_views(day)
+    pages = max(1, (len(people) + A_PAGE - 1) // A_PAGE)
+    page = min(max(page, 0), pages - 1)
+    lines = [f"<b>📈 Analysis · {day:%d %b %Y}</b>", ""]
+    if not people:
+        lines.append("<i>No successful checks on this date.</i>")
+    else:
+        lines += [f"👥 Uploaders: <b>{len(people)}</b> · 🔗 Links: <b>{sum(p['links'] for p in people)}</b>",
+                  f"👁 Total views: <b>{sum(p['views'] for p in people):,}</b> "
+                  f"(<b>{sum(p['gain'] for p in people):+,}</b> gained)", ""]
+        for i, p in enumerate(people[page * A_PAGE:(page + 1) * A_PAGE], page * A_PAGE + 1):
+            lines.append(f"{i}. <b>{escape(short(p['name'], 40))}</b>\n"
+                         f"    👁 {p['views']:,} ({p['gain']:+,}) · 🔗 {p['links']}")
+
+    rows = []
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(btn("◀️", f"a:day:{day}:{page - 1}"))
+        nav.append(btn(f"{page + 1}/{pages}", "noop"))
+        if page < pages - 1:
+            nav.append(btn("▶️", f"a:day:{day}:{page + 1}"))
+        rows.append(nav)
+    days = [btn("⬅️ Previous day", f"a:day:{day - timedelta(days=1)}:0")]
+    if day < today:
+        days.append(btn("Next day ➡️", f"a:day:{day + timedelta(days=1)}:0"))
+    rows += [days, [btn("🔎 Pick a date", f"a:cal:{day:%Y-%m}"), btn("⬅️ Back", "a:menu")]]
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data == "a:menu", IsAdmin())
+async def cb_a_menu(cb: CallbackQuery):
+    await edit(cb, "<b>📈 Detailed analysis</b>\nViews per uploader. Choose a date.", analysis_menu())
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("a:cal:"), IsAdmin())
+async def cb_a_cal(cb: CallbackQuery):
+    await edit(cb, "<b>🔎 Pick a date</b>", calendar_kb(cb.data.split(":")[2]))
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("a:day:"), IsAdmin())
+async def cb_a_day(cb: CallbackQuery):
+    _, _, day, page = cb.data.split(":")
+    text, kb = await analysis_day_view(day, int(page))
+    await edit(cb, text, kb)
+    await cb.answer()
 
 
 # ───────────────────────── Settings ─────────────────────────
