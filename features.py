@@ -1,17 +1,16 @@
 """
 Link-collector bot – all logic: database, link detection, admin panel, upload handler.
-
 How it works
-  • ADMIN defines "link rules" (what kind of links the bot accepts):
-        🌐 Starts with …   e.g. https://flezen.com/
-        🏷 Domain          e.g. flezen.com  (also matches sub.flezen.com)
-        ✈️ Any Telegram link (t.me / telegram.me / telegram.dog / tg://)
-  • ANY user sends a message with links (or forwards a public-channel post).
-    Every link is checked against the enabled rules:
-        match      → saved to the database (Neon / PostgreSQL, or SQLite locally)
-        no match   → rejected
-        duplicate  → ignored (links are unique across all users)
-  • Only admins can open the panel, change rules, browse / delete / export links.
+• ADMIN defines "link rules" (what kind of links the bot accepts):
+🌐 Starts with …   e.g. https://flezen.com/
+🏷 Domain          e.g. flezen.com  (also matches sub.flezen.com)
+✈️ Any Telegram link (t.me / telegram.me / telegram.dog / tg://)
+• ANY user sends a message with links (or forwards a public-channel post).
+Every link is checked against the enabled rules:
+match      → saved to the database (Neon / PostgreSQL, or SQLite locally)
+no match   → rejected
+duplicate  → ignored (links are unique across all users)
+• Only admins can open the panel, change rules, browse / delete / export links.
 """
 import asyncio
 import csv
@@ -45,7 +44,6 @@ log = logging.getLogger("features")
 ADMIN_IDS = {
     int(x) for x in os.getenv("ADMIN_ID", "").replace(" ", "").split(",") if x.strip().isdigit()
 }
-
 TZ_NAME = os.getenv("TIMEZONE", "UTC")
 try:
     TZ = ZoneInfo(TZ_NAME)
@@ -58,24 +56,23 @@ DEFAULTS = {
     "show_rejected": "1",   # 1 = tell users which links were not accepted
     "notify_admin": "0",    # 1 = admins get a message for every new link
 }
-
 SETTING_LABELS = {
     "uploads_on": "📥 Accept uploads",
     "reply_users": "💬 Reply to users",
     "show_rejected": "🚫 Tell users about rejected links",
     "notify_admin": "🔔 Notify admins on new link",
 }
-
 TG_HOSTS = {"t.me", "telegram.me", "telegram.dog"}
 MAX_URLS_PER_MESSAGE = 20
 PAGE = 8
 
 router = Router()
 
-# ───────────────────────── Database ─────────────────────────
+───────────────────────── Database ─────────────────────────
+
 # DATABASE_URL examples:
-#   postgresql://user:pass@ep-xxx.neon.tech/neondb?sslmode=require   (Neon / PostgreSQL)
-#   sqlite:///links.db                                               (local file)
+# postgresql://user:pass@ep-xxx.neon.tech/neondb?sslmode=require   (Neon / PostgreSQL)
+# sqlite:///links.db                                               (local file)
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 IS_PG = DATABASE_URL.startswith(("postgres://", "postgresql://", "postgresql+asyncpg://"))
 SQLITE_PATH = "links.db"
@@ -96,7 +93,6 @@ else:
 
 _pool = None  # asyncpg pool (PostgreSQL only)
 
-
 def _pg_sql(sql: str) -> str:
     """Write SQL with ? placeholders; convert to $1, $2 … for PostgreSQL."""
     out, n = [], 0
@@ -108,13 +104,11 @@ def _pg_sql(sql: str) -> str:
             out.append(ch)
     return "".join(out)
 
-
 def _rowcount(status) -> int:
     try:
         return int(str(status).split()[-1])
     except (ValueError, IndexError):
         return 0
-
 
 async def db_execute(sql: str, *args) -> int:
     if IS_PG:
@@ -124,7 +118,6 @@ async def db_execute(sql: str, *args) -> int:
         await db.commit()
         return cur.rowcount
 
-
 async def db_insert_id(sql: str, *args) -> int:
     if IS_PG:
         return int(await _pool.fetchval(_pg_sql(sql) + " RETURNING id", *args))
@@ -132,7 +125,6 @@ async def db_insert_id(sql: str, *args) -> int:
         cur = await db.execute(sql, args)
         await db.commit()
         return cur.lastrowid
-
 
 async def db_fetchall(sql: str, *args) -> list[dict]:
     if IS_PG:
@@ -142,11 +134,9 @@ async def db_fetchall(sql: str, *args) -> list[dict]:
         cur = await db.execute(sql, args)
         return [dict(r) for r in await cur.fetchall()]
 
-
 async def db_fetchone(sql: str, *args) -> dict | None:
     rows = await db_fetchall(sql, *args)
     return rows[0] if rows else None
-
 
 async def init_db():
     global _pool
@@ -190,10 +180,11 @@ async def init_db():
     await db_execute("CREATE INDEX IF NOT EXISTS idx_links_rule ON links(rule_id)")
     await db_execute("CREATE INDEX IF NOT EXISTS idx_links_time ON links(created_at)")
     await db_execute("CREATE INDEX IF NOT EXISTS idx_links_user ON links(user_id)")
-
+    
     # Result columns, filled in by the click.py automation after it has opened each link.
     for col, typ in (("status", "TEXT"), ("media_name", "TEXT"), ("views", "TEXT"),
-                     ("uploaded", "TEXT"), ("processed_at", real), ("checks", "INTEGER")):
+                     ("uploaded", "TEXT"), ("processed_at", real), ("checks", "INTEGER"),
+                     ("checked_round", "INTEGER")):
         try:
             await db_execute(f"ALTER TABLE links ADD COLUMN {'IF NOT EXISTS ' if IS_PG else ''}{col} {typ}")
         except Exception:
@@ -216,9 +207,10 @@ async def init_db():
     )
     await db_execute("CREATE INDEX IF NOT EXISTS idx_checks_link ON link_checks(link_id, checked_at)")
     await db_execute("CREATE INDEX IF NOT EXISTS idx_checks_time ON link_checks(checked_at)")
-
+    
     for table, column in (("links", "uploader TEXT"), ("link_checks", "uploader TEXT"),
-                          ("link_checks", "checking_date DATE"), ("link_checks", "checking_time TIME")):
+                          ("link_checks", "checking_date DATE"), ("link_checks", "checking_time TIME"),
+                          ("link_checks", "device_serial TEXT"), ("link_checks", "checked_round INTEGER")):
         try:
             await db_execute(f"ALTER TABLE {table} ADD COLUMN {'IF NOT EXISTS ' if IS_PG else ''}{column}")
         except Exception:
@@ -235,7 +227,14 @@ async def init_db():
         )"""
     )
     await db_execute("CREATE INDEX IF NOT EXISTS idx_health_time ON link_health(checked_at)")
-
+    
+    # Round state table for automation
+    await db_execute(
+        f"""CREATE TABLE IF NOT EXISTS run_state (
+            key TEXT PRIMARY KEY,
+            value {big} NOT NULL
+        )"""
+    )
 
 async def close_db():
     global _pool
@@ -243,12 +242,11 @@ async def close_db():
         await _pool.close()
         _pool = None
 
+───────────────────────── Settings ─────────────────────────
 
-# ───────────────────────── Settings ─────────────────────────
 async def get_setting(key: str) -> str:
     row = await db_fetchone("SELECT value FROM settings WHERE key=?", key)
     return row["value"] if row else DEFAULTS.get(key, "")
-
 
 async def set_setting(key: str, value: str):
     await db_execute(
@@ -256,24 +254,21 @@ async def set_setting(key: str, value: str):
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, value,
     )
 
-
 async def flag(key: str) -> bool:
     return (await get_setting(key)) == "1"
 
+───────────────────────── Link detection ─────────────────────────
 
-# ───────────────────────── Link detection ─────────────────────────
 URL_RE = re.compile(
-    r"(?i)(?:\b(?:https?|tg)://|\b(?:t\.me|telegram\.me|telegram\.dog)/)[^\s<>\"']+"
+    r"(?i)(?:\b(?:https?|tg)://|\b(?:t.me|telegram.me|telegram.dog)/)[^\s<>"']+"
 )
 _SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*://", re.I)
 
-
 def _clean(u: str) -> str:
-    u = u.strip().rstrip(".,;:!?)]}>'\"»")
+    u = u.strip().rstrip(".,;:!?)]}>'"»")
     if u and not _SCHEME_RE.match(u):
         u = "https://" + u
     return u
-
 
 def extract_urls(message: Message) -> list[str]:
     """All links in a message: text, captions, hidden (text_link) links, forwarded channel posts."""
@@ -286,13 +281,12 @@ def extract_urls(message: Message) -> list[str]:
                 found.append(e.url)
             elif e.type == "url":
                 found.append(e.extract_from(text))
-        found += URL_RE.findall(text)
+    found += URL_RE.findall(text)
     fo = message.forward_origin
     if fo is not None and getattr(fo, "type", None) == "channel":
         uname_ = getattr(fo.chat, "username", None)
         if uname_:
             found.append(f"https://t.me/{uname_}/{fo.message_id}")
-
     out, seen = [], set()
     for raw in found:
         u = _clean(raw)
@@ -304,7 +298,6 @@ def extract_urls(message: Message) -> list[str]:
             seen.add(n)
             out.append(u)
     return out[:MAX_URLS_PER_MESSAGE]
-
 
 def normalize(url: str) -> str:
     """Canonical form used for duplicate detection (case/www/http/fragment/trailing slash)."""
@@ -318,11 +311,9 @@ def normalize(url: str) -> str:
         return f"https://{netloc}{sp.path.rstrip('/')}" + (f"?{sp.query}" if sp.query else "")
     return urlunsplit((scheme, sp.netloc, sp.path, sp.query, "")).rstrip("/")
 
-
 def _bare(u: str) -> str:
     u = re.sub(r"^[a-z][a-z0-9+.-]*://", "", u.strip().lower())
     return u[4:] if u.startswith("www.") else u
-
 
 def rule_matches(rule: dict, url: str) -> bool:
     try:
@@ -347,13 +338,11 @@ def rule_matches(rule: dict, url: str) -> bool:
         return u[len(p)] in "/?#"   # "flezen.com" must not match "flezen.com.evil.org"
     return False
 
-
 def match_rule(rules: list[dict], url: str) -> dict | None:
     for r in rules:
         if r["enabled"] and rule_matches(r, url):
             return r
     return None
-
 
 def parse_pattern(kind: str, raw: str) -> str | None:
     """Validate what the admin typed. Returns the pattern to store, or None if invalid."""
@@ -380,15 +369,13 @@ def parse_pattern(kind: str, raw: str) -> str | None:
         return None
     return None
 
+───────────────────────── Rules (DB) ─────────────────────────
 
-# ───────────────────────── Rules (DB) ─────────────────────────
 async def rule_all() -> list[dict]:
     return await db_fetchall("SELECT * FROM link_rules ORDER BY id")
 
-
 async def rule_get(rid: int) -> dict | None:
     return await db_fetchone("SELECT * FROM link_rules WHERE id=?", rid)
-
 
 async def rule_add(kind: str, pattern: str) -> int | None:
     if await db_fetchone("SELECT id FROM link_rules WHERE kind=? AND pattern=?", kind, pattern):
@@ -398,12 +385,10 @@ async def rule_add(kind: str, pattern: str) -> int | None:
         kind, pattern, time.time(),
     )
 
-
 def rule_label(r: dict) -> str:
     if r["kind"] == "telegram":
         return "Telegram links"
     return r["pattern"]
-
 
 def rule_desc(r: dict) -> str:
     if r["kind"] == "telegram":
@@ -412,31 +397,26 @@ def rule_desc(r: dict) -> str:
         return f"Domain {r['pattern']} (and its subdomains)"
     return f"Starts with {r['pattern']}"
 
-
 async def accepted_text() -> str:
     rules = [r for r in await rule_all() if r["enabled"]]
     if not rules:
         return ""
     return "\n".join(f"• {escape(rule_desc(r))}" for r in rules)
 
+───────────────────────── Helpers ─────────────────────────
 
-# ───────────────────────── Helpers ─────────────────────────
 def short(s: str, n: int) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
 
-
 def fmt_ts(ts) -> str:
     return datetime.fromtimestamp(float(ts), TZ).strftime("%d %b %Y %H:%M")
-
 
 def person(username, full_name, uid) -> str:
     name = escape(full_name or "—")
     at = f" (@{escape(username)})" if username else ""
     return f"{name}{at} · <code>{uid}</code>"
 
-
 STATUS_ICON = {"done": "✅", "failed": "❌"}   # anything else = still waiting (⏳)
-
 
 def views_num(s) -> int | None:
     """'1,234' / '1.2K' / '3M' -> a number, so two checks can be compared."""
@@ -451,7 +431,6 @@ def views_num(s) -> int | None:
     except ValueError:
         return None
 
-
 def ago(ts) -> str:
     sec = max(0, int(time.time() - float(ts)))
     if sec < 90:
@@ -462,26 +441,23 @@ def ago(ts) -> str:
         return f"{sec // 3600} h ago"
     return f"{sec // 86400} days ago"
 
-
 def pct(ok, total) -> str:
     return f"{round(100 * ok / total)}%" if total else "—"
-
 
 def result_text(r: dict) -> str:
     """Latest result of the click.py automation for one link (shown in the link details)."""
     st, n = r.get("status"), r.get("checks") or 0
     when = f"\n🕒 Last check: {fmt_ts(r['processed_at'])} ({ago(r['processed_at'])})" if r.get("processed_at") else ""
-    count = f"\n🔁 Checks so far: <b>{n}</b>" if n else ""
+    count = f"\n🔁 Checks so far:  <b>{n}</b>" if n else ""
     if st == "done":
-        return (f"\n✅ <b>Working</b> – the last check succeeded\n📄 Name: {escape(r.get('media_name') or '—')}\n"
+        return (f"\n✅  <b>Working</b> – the last check succeeded\n📄 Name: {escape(r.get('media_name') or '—')}\n"
                 f"👁 Views: {escape(r.get('views') or '—')}\n📅 Uploaded: {escape(r.get('uploaded') or '—')}{when}{count}")
     if st == "failed":
         known = ""
         if r.get("media_name") or r.get("views"):
             known = f"\nLast known: {escape(r.get('media_name') or '—')} · {escape(r.get('views') or '—')} views"
-        return f"\n❌ <b>Failing</b> – the last check failed{when}{count}{known}"
-    return "\n⏳ <b>Never checked yet</b>"
-
+        return f"\n❌  <b>Failing</b> – the last check failed{when}{count}{known}"
+    return "\n⏳  <b>Never checked yet</b>"
 
 def time_windows():
     now = datetime.now(TZ)
@@ -494,8 +470,8 @@ def time_windows():
         ("All time", 0.0, 4e9),
     ]
 
+───────────────────────── User upload handler ─────────────────────────
 
-# ───────────────────────── User upload handler ─────────────────────────
 async def save_link(url: str, rule: dict, user) -> bool:
     n = await db_execute(
         "INSERT INTO links (url, norm, rule_id, rule_label, user_id, username, full_name, created_at) "
@@ -505,12 +481,10 @@ async def save_link(url: str, rule: dict, user) -> bool:
     )
     return n == 1
 
-
 async def process_upload(message: Message, bot: Bot):
     user = message.from_user
     is_admin = user.id in ADMIN_IDS
     reply = await flag("reply_users")
-
     urls = extract_urls(message)
     if not urls:
         if reply:
@@ -520,18 +494,15 @@ async def process_upload(message: Message, bot: Bot):
                 + (f"Send me a link from:\n{acc}" if acc else "No link types are accepted yet.")
             )
         return
-
     if not is_admin and not await flag("uploads_on"):
         if reply:
             await message.answer("⏸ Uploads are paused right now. Please try again later.")
         return
-
     rules = await rule_all()
     if not any(r["enabled"] for r in rules):
         if reply:
             await message.answer("⚙️ The admin hasn't chosen which links to accept yet.")
         return
-
     saved, dupes, rejected = [], [], []
     for u in urls:
         rule = match_rule(rules, u)
@@ -541,9 +512,7 @@ async def process_upload(message: Message, bot: Bot):
             saved.append((u, rule))
         else:
             dupes.append(u)
-
     log.info("Upload user=%s saved=%d dup=%d rejected=%d", user.id, len(saved), len(dupes), len(rejected))
-
     if saved and await flag("notify_admin"):
         for aid in ADMIN_IDS:
             if aid == user.id:
@@ -553,10 +522,8 @@ async def process_upload(message: Message, bot: Bot):
                 await bot.send_message(aid, f"🆕 <b>{len(saved)} new link(s)</b> from {person(user.username, user.full_name, user.id)}\n{lines}")
             except Exception:
                 log.debug("Could not notify admin %s", aid)
-
     if not reply:
         return
-
     parts = []
     if saved:
         parts.append(f"✅ <b>Saved {len(saved)}</b>")
@@ -571,28 +538,23 @@ async def process_upload(message: Message, bot: Bot):
         parts.append(f"🚫 Not accepted: {len(rejected)}")
     await message.answer("\n".join(parts))
 
+───────────────────────── Admin UI helpers ─────────────────────────
 
-# ───────────────────────── Admin UI helpers ─────────────────────────
 class IsAdmin(Filter):
-    async def __call__(self, event: Message | CallbackQuery) -> bool:
+    async def call(self, event: Message | CallbackQuery) -> bool:
         return bool(event.from_user and event.from_user.id in ADMIN_IDS)
-
 
 class Form(StatesGroup):
     rule_value = State()
     test_link = State()
 
-
 def btn(text: str, data: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(text=text, callback_data=data)
-
 
 def kb_of(*rows) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[list(r) for r in rows])
 
-
 HOME_BTN = btn("⬅️ Back", "home")
-
 
 async def edit(cb: CallbackQuery, text: str, kb: InlineKeyboardMarkup):
     try:
@@ -601,26 +563,26 @@ async def edit(cb: CallbackQuery, text: str, kb: InlineKeyboardMarkup):
         if "not modified" not in str(e).lower():
             raise
 
+───────────────────────── Home panel ─────────────────────────
 
-# ───────────────────────── Home panel ─────────────────────────
 async def panel() -> tuple[str, InlineKeyboardMarkup]:
     total = (await db_fetchone("SELECT COUNT(*) c FROM links"))["c"]
-    today = (await db_fetchone("SELECT COUNT(*) c FROM links WHERE created_at>=?", time_windows()[0][1]))["c"]
+    today = (await db_fetchone("SELECT COUNT(*) c FROM links WHERE created_at >=?", time_windows()[0][1]))["c"]
     rules = await rule_all()
     on = sum(1 for r in rules if r["enabled"])
     uploads = "🟢 open" if await flag("uploads_on") else "⏸ paused"
     done = (await db_fetchone("SELECT COUNT(*) c FROM links WHERE status=?", "done"))["c"]
     failed = (await db_fetchone("SELECT COUNT(*) c FROM links WHERE status=?", "failed"))["c"]
     last = (await db_fetchone("SELECT MAX(checked_at) t FROM link_checks"))["t"]
-    last_line = f"<b>{fmt_ts(last)}</b> ({ago(last)})" if last else "never"
+    last_line = f" <b>{fmt_ts(last)}</b> ({ago(last)})" if last else "never"
     text = (
         "<b>🔗 Link Collector – admin panel</b>\n\n"
-        f"📚 Saved links: <b>{total}</b> (today <b>{today}</b>)\n"
-        f"🔍 Links now: ✅ <b>{done}</b> working · ❌ <b>{failed}</b> failing · ⏳ <b>{total - done - failed}</b> never checked\n"
+        f"📚 Saved links:  <b>{total}</b> (today  <b>{today}</b>)\n"
+        f"🔍 Links now: ✅  <b>{done}</b> working · ❌  <b>{failed}</b> failing · ⏳  <b>{total - done - failed}</b> never checked\n"
         f"🕒 Last check: {last_line}\n"
-        f"🧩 Rules: <b>{on}</b> active / {len(rules)} total\n"
+        f"🧩 Rules:  <b>{on}</b> active / {len(rules)} total\n"
         f"📥 Uploads: {uploads}\n\n"
-        + ("<b>Accepted links</b>\n" + (await accepted_text()) if on else "⚠️ No active rule yet – add one in <b>Link rules</b>.")
+        + ("<b>Accepted links</b>\n" + (await accepted_text()) if on else "⚠️ No active rule yet – add one in  <b>Link rules</b>.")
     )
     kb = kb_of(
         [btn("🧩 Link rules", "r:menu"), btn("📚 Saved links", "l:menu")],
@@ -631,7 +593,6 @@ async def panel() -> tuple[str, InlineKeyboardMarkup]:
     )
     return text, kb
 
-
 async def show_panel(target: Message | CallbackQuery):
     text, kb = await panel()
     if isinstance(target, CallbackQuery):
@@ -639,20 +600,17 @@ async def show_panel(target: Message | CallbackQuery):
     else:
         await target.answer(text, reply_markup=kb)
 
-
 @router.message(CommandStart(), IsAdmin(), F.chat.type == "private")
 @router.message(Command("panel"), IsAdmin(), F.chat.type == "private")
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     await show_panel(message)
 
-
 @router.message(Command("cancel"), IsAdmin())
 async def cmd_cancel(message: Message, state: FSMContext):
     await state.clear()
     await message.answer("❎ Cancelled.")
     await show_panel(message)
-
 
 @router.message(CommandStart(), F.chat.type == "private")
 async def cmd_start_user(message: Message):
@@ -662,35 +620,32 @@ async def cmd_start_user(message: Message):
         + (f"<b>Accepted links:</b>\n{acc}" if acc else "Nothing is accepted yet – please check back later.")
     )
 
-
 @router.callback_query(F.data == "home", IsAdmin())
 async def cb_home(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     await show_panel(cb)
     await cb.answer()
 
-
 @router.callback_query(F.data == "noop")
 async def cb_noop(cb: CallbackQuery):
     await cb.answer()
 
+───────────────────────── Link rules ─────────────────────────
 
-# ───────────────────────── Link rules ─────────────────────────
 async def rules_view() -> tuple[str, InlineKeyboardMarkup]:
     rules = await rule_all()
     counts = {r["rule_id"]: r["c"] for r in await db_fetchall("SELECT rule_id, COUNT(*) c FROM links GROUP BY rule_id")}
     text = (
         "<b>🧩 Link rules</b>\n\n"
-        "Users can only upload links that match an <b>enabled</b> rule.\n"
+        "Users can only upload links that match an  <b>enabled</b> rule.\n"
         "🟢 enabled · ⚪ disabled"
-        + ("" if rules else "\n\n<i>No rules yet.</i>")
+        + (" " if rules else "\n\n<i>No rules yet.</i>")
     )
     rows = [[btn(f"{'🟢' if r['enabled'] else '⚪'} {short(rule_label(r), 30)} · {counts.get(r['id'], 0)}", f"r:open:{r['id']}")]
             for r in rules]
     rows.append([btn("➕ Add rule", "r:add"), btn("🧪 Test a link", "r:test")])
     rows.append([HOME_BTN])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
-
 
 @router.callback_query(F.data == "r:menu", IsAdmin())
 async def cb_r_menu(cb: CallbackQuery, state: FSMContext):
@@ -699,15 +654,14 @@ async def cb_r_menu(cb: CallbackQuery, state: FSMContext):
     await edit(cb, text, kb)
     await cb.answer()
 
-
 @router.callback_query(F.data == "r:add", IsAdmin())
 async def cb_r_add(cb: CallbackQuery):
     await edit(
         cb,
         "<b>➕ New rule – what kind of link?</b>\n\n"
-        "🌐 <b>Starts with</b> – the link must begin with text you choose, e.g. <code>https://flezen.com/</code>\n"
-        "🏷 <b>Domain</b> – any link on a site, e.g. <code>flezen.com</code> (subdomains too)\n"
-        "✈️ <b>Any Telegram link</b> – t.me, telegram.me, tg://",
+        "🌐  <b>Starts with</b> – the link must begin with text you choose, e.g.  <code>https://flezen.com/</code>\n"
+        "🏷  <b>Domain</b> – any link on a site, e.g.  <code>flezen.com</code> (subdomains too)\n"
+        "✈️  <b>Any Telegram link</b> – t.me, telegram.me, tg://",
         kb_of(
             [btn("🌐 Starts with…", "r:k:prefix")],
             [btn("🏷 Domain…", "r:k:domain")],
@@ -716,7 +670,6 @@ async def cb_r_add(cb: CallbackQuery):
         ),
     )
     await cb.answer()
-
 
 @router.callback_query(F.data.startswith("r:k:"), IsAdmin())
 async def cb_r_kind(cb: CallbackQuery, state: FSMContext):
@@ -730,12 +683,11 @@ async def cb_r_kind(cb: CallbackQuery, state: FSMContext):
         return await cb.answer()
     await state.set_state(Form.rule_value)
     await state.update_data(kind=kind)
-    ask = ("Send the text links must <b>start with</b>.\nExample: <code>https://flezen.com/</code>"
+    ask = ("Send the text links must  <b>start with</b>.\nExample:  <code>https://flezen.com/</code>"
            if kind == "prefix" else
-           "Send the <b>domain</b>.\nExample: <code>flezen.com</code>")
+           "Send the  <b>domain</b>.\nExample:  <code>flezen.com</code>")
     await edit(cb, f"{ask}\n\n/cancel to abort.", kb_of([btn("⬅️ Back", "r:menu")]))
     await cb.answer()
-
 
 @router.message(Form.rule_value, IsAdmin())
 async def msg_rule_value(message: Message, state: FSMContext):
@@ -750,14 +702,12 @@ async def msg_rule_value(message: Message, state: FSMContext):
     text, kb = await rules_view()
     await message.answer(("✅ Rule added.\n\n" if rid else "ℹ️ That rule already exists.\n\n") + text, reply_markup=kb)
 
-
 @router.callback_query(F.data == "r:test", IsAdmin())
 async def cb_r_test(cb: CallbackQuery, state: FSMContext):
     await state.set_state(Form.test_link)
     await edit(cb, "🧪 Send a link and I'll tell you whether the current rules would accept it.\n\n/cancel to abort.",
                kb_of([btn("⬅️ Back", "r:menu")]))
     await cb.answer()
-
 
 @router.message(Form.test_link, IsAdmin())
 async def msg_test_link(message: Message, state: FSMContext):
@@ -767,10 +717,9 @@ async def msg_test_link(message: Message, state: FSMContext):
         return
     await state.clear()
     rule = match_rule(await rule_all(), urls[0])
-    res = (f"✅ <b>Accepted</b> – matches: {escape(rule_desc(rule))}" if rule else "🚫 <b>Rejected</b> – no enabled rule matches.")
+    res = (f"✅  <b>Accepted</b> – matches: {escape(rule_desc(rule))}" if rule else "🚫  <b>Rejected</b> – no enabled rule matches.")
     text, kb = await rules_view()
     await message.answer(f"<code>{escape(short(urls[0], 200))}</code>\n{res}\n\n{text}", reply_markup=kb)
-
 
 @router.callback_query(F.data.startswith("r:open:"), IsAdmin())
 async def cb_r_open(cb: CallbackQuery):
@@ -783,7 +732,7 @@ async def cb_r_open(cb: CallbackQuery):
         cb,
         f"<b>🧩 Rule #{rid}</b>\n\n{escape(rule_desc(r))}\n\n"
         f"Status: {'🟢 enabled' if r['enabled'] else '⚪ disabled'}\n"
-        f"Links saved with this rule: <b>{n}</b>",
+        f"Links saved with this rule:  <b>{n}</b>",
         kb_of(
             [btn("⏸ Disable" if r["enabled"] else "▶️ Enable", f"r:tog:{rid}")],
             [btn("🗑 Delete rule", f"r:del:{rid}")],
@@ -792,27 +741,24 @@ async def cb_r_open(cb: CallbackQuery):
     )
     await cb.answer()
 
-
 @router.callback_query(F.data.startswith("r:tog:"), IsAdmin())
 async def cb_r_tog(cb: CallbackQuery):
     rid = int(cb.data.split(":")[2])
     r = await rule_get(rid)
     if r:
         await db_execute("UPDATE link_rules SET enabled=? WHERE id=?", 0 if r["enabled"] else 1, rid)
-    cb.data = f"r:open:{rid}"
-    await cb_r_open(cb)
-
+        cb.data = f"r:open:{rid}"
+        await cb_r_open(cb)
 
 @router.callback_query(F.data.startswith("r:del:"), IsAdmin())
 async def cb_r_del(cb: CallbackQuery):
     rid = int(cb.data.split(":")[2])
     await edit(
         cb,
-        "🗑 <b>Delete this rule?</b>\nLinks already saved are <b>kept</b>; users just can't upload new links of this type.",
+        "🗑  <b>Delete this rule?</b>\nLinks already saved are  <b>kept</b>; users just can't upload new links of this type.",
         kb_of([btn("✅ Yes, delete", f"r:delyes:{rid}"), btn("❌ No", f"r:open:{rid}")]),
     )
     await cb.answer()
-
 
 @router.callback_query(F.data.startswith("r:delyes:"), IsAdmin())
 async def cb_r_delyes(cb: CallbackQuery):
@@ -821,8 +767,8 @@ async def cb_r_delyes(cb: CallbackQuery):
     await edit(cb, "🗑 Rule deleted.\n\n" + text, kb)
     await cb.answer()
 
+───────────────────────── Saved links ─────────────────────────
 
-# ───────────────────────── Saved links ─────────────────────────
 async def links_menu_view() -> tuple[str, InlineKeyboardMarkup]:
     total = (await db_fetchone("SELECT COUNT(*) c FROM links"))["c"]
     by = await db_fetchall(
@@ -836,13 +782,11 @@ async def links_menu_view() -> tuple[str, InlineKeyboardMarkup]:
     rows.append([HOME_BTN])
     return "<b>📚 Saved links</b>\nPick a group to browse.", InlineKeyboardMarkup(inline_keyboard=rows)
 
-
 @router.callback_query(F.data == "l:menu", IsAdmin())
 async def cb_l_menu(cb: CallbackQuery):
     text, kb = await links_menu_view()
     await edit(cb, text, kb)
     await cb.answer()
-
 
 async def list_view(rid: int, page: int) -> tuple[str, InlineKeyboardMarkup]:
     where, args = ("WHERE rule_id=?", [rid]) if rid else ("", [])
@@ -863,8 +807,7 @@ async def list_view(rid: int, page: int) -> tuple[str, InlineKeyboardMarkup]:
     rows.append(nav)
     rows.append([btn("📤 Export CSV", f"l:export:{rid}"), btn("⬅️ Back", "l:menu")])
     title = "All links" if not rid else "Links of this rule"
-    return f"<b>📚 {title}</b> · {total} total" + ("" if total else "\n\n<i>Nothing saved yet.</i>"), InlineKeyboardMarkup(inline_keyboard=rows)
-
+    return f"<b>📚 {title}</b> · {total} total" + (" " if total else "\n\n<i>Nothing saved yet.</i>"), InlineKeyboardMarkup(inline_keyboard=rows)
 
 @router.callback_query(F.data.startswith("l:list:"), IsAdmin())
 async def cb_l_list(cb: CallbackQuery):
@@ -872,7 +815,6 @@ async def cb_l_list(cb: CallbackQuery):
     text, kb = await list_view(int(rid), int(page))
     await edit(cb, text, kb)
     await cb.answer()
-
 
 @router.callback_query(F.data.startswith("l:open:"), IsAdmin())
 async def cb_l_open(cb: CallbackQuery):
@@ -890,7 +832,6 @@ async def cb_l_open(cb: CallbackQuery):
     )
     await cb.answer()
 
-
 @router.callback_query(F.data.startswith("l:del:"), IsAdmin())
 async def cb_l_del(cb: CallbackQuery):
     _, _, lid, rid, page = cb.data.split(":")
@@ -900,7 +841,6 @@ async def cb_l_del(cb: CallbackQuery):
     text, kb = await list_view(int(rid), int(page))
     await edit(cb, "🗑 Link deleted.\n\n" + text, kb)
     await cb.answer()
-
 
 @router.callback_query(F.data.startswith("l:export:"), IsAdmin())
 async def cb_l_export(cb: CallbackQuery):
@@ -921,29 +861,28 @@ async def cb_l_export(cb: CallbackQuery):
     await cb.message.answer_document(BufferedInputFile(data, filename="links.csv"), caption=f"📤 {len(rows)} links")
     await cb.answer()
 
+───────────────────────── Stats ─────────────────────────
 
-# ───────────────────────── Stats ─────────────────────────
 @router.callback_query(F.data == "s:menu", IsAdmin())
 async def cb_stats(cb: CallbackQuery):
     lines = ["<b>📊 Stats</b>", f"<i>Timezone: {escape(TZ_NAME)}</i>", ""]
     for name, t0, t1 in time_windows():
-        c = (await db_fetchone("SELECT COUNT(*) c FROM links WHERE created_at>=? AND created_at<?", t0, t1))["c"]
-        lines.append(f"• {name}: <b>{c}</b>")
+        c = (await db_fetchone("SELECT COUNT(*) c FROM links WHERE created_at >=? AND created_at <?", t0, t1))["c"]
+        lines.append(f"• {name}:  <b>{c}</b>")
     uniq = (await db_fetchone("SELECT COUNT(DISTINCT user_id) c FROM links"))["c"]
-    lines += ["", f"👥 Unique uploaders: <b>{uniq}</b>"]
+    lines += ["", f"👥 Unique uploaders:  <b>{uniq}</b>"]
     top = await db_fetchall(
         "SELECT user_id, MAX(full_name) n, MAX(username) u, COUNT(*) c FROM links GROUP BY user_id ORDER BY c DESC LIMIT 5"
     )
     if top:
         lines += ["", "<b>🏆 Top uploaders</b>"]
-        lines += [f"{i}. {person(t['u'], t['n'], t['user_id'])} — <b>{t['c']}</b>" for i, t in enumerate(top, 1)]
+        lines += [f"{i}. {person(t['u'], t['n'], t['user_id'])} —  <b>{t['c']}</b>" for i, t in enumerate(top, 1)]
     await edit(cb, "\n".join(lines), kb_of([btn("🔄 Refresh", "s:menu")], [HOME_BTN]))
     await cb.answer()
 
+───────────────────────── Check status (history of the click.py automation) ─────────────────────────
 
-# ───────────────────────── Check status (history of the click.py automation) ─────────────────────────
 RECENT = 10
-
 
 async def history_text(lid: int) -> str:
     """Last checks of one link, with how its views changed since the check before."""
@@ -964,24 +903,23 @@ async def history_text(lid: int) -> str:
             out.append(f"❌ {fmt_ts(r['checked_at'])} · {escape(short(r['note'] or 'failed', 60))}")
     return "\n".join(out)
 
-
 async def checks_view() -> tuple[str, InlineKeyboardMarkup]:
     total = (await db_fetchone("SELECT COUNT(*) c FROM links"))["c"]
     ok = (await db_fetchone("SELECT COUNT(*) c FROM links WHERE status='done'"))["c"]
     bad = (await db_fetchone("SELECT COUNT(*) c FROM links WHERE status='failed'"))["c"]
     last = (await db_fetchone("SELECT MAX(checked_at) t FROM link_checks"))["t"]
     lines = ["<b>🔍 Check status</b>", f"<i>Timezone: {escape(TZ_NAME)}</i>", ""]
-    lines.append(f"🕒 Last check: <b>{fmt_ts(last)}</b> ({ago(last)})" if last else "🕒 No check has run yet.")
+    lines.append(f"🕒 Last check:  <b>{fmt_ts(last)}</b> ({ago(last)})" if last else "🕒 No check has run yet.")
     lines += ["", "<b>Links right now</b> (result of their latest check)",
-              f"✅ Working: <b>{ok}</b>", f"❌ Failing: <b>{bad}</b>", f"⏳ Never checked: <b>{total - ok - bad}</b>",
+              f"✅ Working:  <b>{ok}</b>", f"❌ Failing:  <b>{bad}</b>", f"⏳ Never checked:  <b>{total - ok - bad}</b>",
               "", "<b>Checks done</b>"]
     for name, t0, t1 in time_windows():
         r = await db_fetchone(
             "SELECT COUNT(*) c, SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) ok, "
-            "COUNT(DISTINCT link_id) n, AVG(seconds) s FROM link_checks WHERE checked_at>=? AND checked_at<?", t0, t1)
+            "COUNT(DISTINCT link_id) n, AVG(seconds) s FROM link_checks WHERE checked_at >=? AND checked_at <?", t0, t1)
         c, okc = r["c"] or 0, r["ok"] or 0
         took = f" · ⏱ {int(r['s'])}s each" if r["s"] else ""
-        lines.append(f"• {name}: <b>{c}</b> on {r['n']} links · ✅ {okc} · ❌ {c - okc} · {pct(okc, c)}{took}")
+        lines.append(f"• {name}:  <b>{c}</b> on {r['n']} links · ✅ {okc} · ❌ {c - okc} · {pct(okc, c)}{took}")
     kb = kb_of(
         [btn("📅 Daily history", "c:days"), btn("🕒 Recent checks", "c:recent:0")],
         [btn("❌ Failing links", "c:fail:0")],
@@ -990,12 +928,11 @@ async def checks_view() -> tuple[str, InlineKeyboardMarkup]:
     )
     return "\n".join(lines), kb
 
-
 async def days_view() -> tuple[str, InlineKeyboardMarkup]:
     midnight = datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
     since = (midnight - timedelta(days=13)).timestamp()
     rows = await db_fetchall(
-        "SELECT checked_at, status, link_id FROM link_checks WHERE checked_at>=? ORDER BY checked_at DESC LIMIT 50000", since)
+        "SELECT checked_at, status, link_id FROM link_checks WHERE checked_at >=? ORDER BY checked_at DESC LIMIT 50000", since)
     days: dict = {}
     for r in rows:
         t = datetime.fromtimestamp(float(r["checked_at"]), TZ)
@@ -1014,7 +951,6 @@ async def days_view() -> tuple[str, InlineKeyboardMarkup]:
                      f"✅ {d['ok']} · ❌ {d['n'] - d['ok']} · {pct(d['ok'], d['n'])}")
         lines.append(f"   🕒 {d['first'].strftime('%H:%M')} → {d['last'].strftime('%H:%M')}")
     return "\n".join(lines), kb_of([btn("⬅️ Back", "c:menu")])
-
 
 async def recent_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
     total = (await db_fetchone("SELECT COUNT(*) c FROM link_checks"))["c"]
@@ -1044,7 +980,6 @@ async def recent_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
         nav.append(btn("▶️", f"c:recent:{page + 1}"))
     return "\n".join(lines), kb_of(nav, [btn("⬅️ Back", "c:menu")])
 
-
 async def fail_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
     total = (await db_fetchone("SELECT COUNT(*) c FROM links WHERE status='failed'"))["c"]
     pages = max(1, (total + PAGE - 1) // PAGE)
@@ -1061,9 +996,8 @@ async def fail_view(page: int) -> tuple[str, InlineKeyboardMarkup]:
         nav.append(btn("▶️", f"c:fail:{page + 1}"))
     rows += [nav, [btn("⬅️ Back", "c:menu")]]
     text = (f"<b>❌ Failing links</b> · {total}\nThe latest check of these links failed. Tap one to see its history."
-            + ("" if total else "\n\n<i>None – every checked link works. 🎉</i>"))
+            + (" " if total else "\n\n<i>None – every checked link works. 🎉</i>"))
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
-
 
 @router.callback_query(F.data == "c:menu", IsAdmin())
 async def cb_c_menu(cb: CallbackQuery):
@@ -1071,13 +1005,11 @@ async def cb_c_menu(cb: CallbackQuery):
     await edit(cb, text, kb)
     await cb.answer()
 
-
 @router.callback_query(F.data == "c:days", IsAdmin())
 async def cb_c_days(cb: CallbackQuery):
     text, kb = await days_view()
     await edit(cb, text, kb)
     await cb.answer()
-
 
 @router.callback_query(F.data.startswith("c:recent:"), IsAdmin())
 async def cb_c_recent(cb: CallbackQuery):
@@ -1085,20 +1017,18 @@ async def cb_c_recent(cb: CallbackQuery):
     await edit(cb, text, kb)
     await cb.answer()
 
-
 @router.callback_query(F.data.startswith("c:fail:"), IsAdmin())
 async def cb_c_fail(cb: CallbackQuery):
     text, kb = await fail_view(int(cb.data.split(":")[2]))
     await edit(cb, text, kb)
     await cb.answer()
 
+───────────────────────── Link health (plain page requests, nothing is clicked) ─────────────────────────
 
-# ───────────────────────── Link health (plain page requests, nothing is clicked) ─────────────────────────
 # Text that means "this file is gone" on a page that still loads. Add the wording your site uses (lower case).
 DEAD_MARKERS = ("file not found", "file has been deleted", "file was deleted", "link expired")
 HEALTH_PARALLEL = 3
 _health_lock = asyncio.Lock()
-
 
 async def probe(session: aiohttp.ClientSession, url: str) -> tuple[bool, str]:
     """(working, reason). Downloads at most 500 KB of the page; no scripts or ads are run."""
@@ -1111,14 +1041,13 @@ async def probe(session: aiohttp.ClientSession, url: str) -> tuple[bool, str]:
                 body += chunk
                 if len(body) >= 500_000:
                     break
-        text = body.decode("utf-8", "ignore").lower()
-        marker = next((m for m in DEAD_MARKERS if m in text), None)
-        return (False, f"page says '{marker}'") if marker else (True, "")
+            text = body.decode("utf-8", "ignore").lower()
+            marker = next((m for m in DEAD_MARKERS if m in text), None)
+            return (False, f"page says '{marker}'") if marker else (True, "")
     except asyncio.TimeoutError:
         return False, "timed out"
     except (aiohttp.ClientError, ValueError) as e:
         return False, type(e).__name__
-
 
 async def run_health_check() -> tuple[int, int]:
     """Check every saved web link once. Returns (working, broken)."""
@@ -1126,7 +1055,6 @@ async def run_health_check() -> tuple[int, int]:
              if r["url"].lower().startswith(("http://", "https://"))]
     gate = asyncio.Semaphore(HEALTH_PARALLEL)
     results = []
-
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
         async def one(link):
             async with gate:
@@ -1135,10 +1063,8 @@ async def run_health_check() -> tuple[int, int]:
                     "INSERT INTO link_health (link_id, checked_at, ok, note) VALUES (?, ?, ?, ?)",
                     link["id"], time.time(), int(ok), note)
                 results.append(ok)
-
         await asyncio.gather(*(one(x) for x in links))
     return sum(results), len(results) - sum(results)
-
 
 async def health_view(day_text: str) -> tuple[str, InlineKeyboardMarkup]:
     today = datetime.now(TZ).date()
@@ -1150,7 +1076,7 @@ async def health_view(day_text: str) -> tuple[str, InlineKeyboardMarkup]:
     rows = await db_fetchall(
         "SELECT h.link_id, h.ok, l.user_id, l.username, l.full_name "
         "FROM link_health h JOIN links l ON l.id = h.link_id "
-        "WHERE h.checked_at>=? AND h.checked_at<? ORDER BY h.checked_at, h.id",
+        "WHERE h.checked_at >=? AND h.checked_at <? ORDER BY h.checked_at, h.id",
         start.timestamp(), (start + timedelta(days=1)).timestamp())
     latest = {r["link_id"]: r for r in rows}          # a link counts once a day: its last result
     people: dict = {}
@@ -1159,8 +1085,8 @@ async def health_view(day_text: str) -> tuple[str, InlineKeyboardMarkup]:
         p["n"] += 1
         p["ok"] += r["ok"]
     ok = sum(p["ok"] for p in people.values())
-    lines = [f"<b>🩺 Link health · {day.strftime('%d %b %Y')}</b>", "",
-             f"Links checked: <b>{len(latest)}</b>   ✅ {ok} working · ❌ {len(latest) - ok} broken"]
+    lines = [f"<b>🩺 Link health · {day.strftime('%d %b %Y')}</b>", " ",
+             f"Links checked:  <b>{len(latest)}</b>   ✅ {ok} working · ❌ {len(latest) - ok} broken"]
     if people:
         lines += ["", "<b>By uploader</b>"]
         ranked = sorted(people.values(), key=lambda p: -p["n"])
@@ -1177,13 +1103,11 @@ async def health_view(day_text: str) -> tuple[str, InlineKeyboardMarkup]:
         nav.append(btn("▶️", f"h:day:{day + timedelta(days=1)}"))
     return "\n".join(lines), kb_of(nav, [btn("▶️ Check all links now", "h:run")], [HOME_BTN])
 
-
 @router.callback_query(F.data.startswith("h:day:"), IsAdmin())
 async def cb_h_day(cb: CallbackQuery):
     text, kb = await health_view(cb.data.split(":", 2)[2])
     await edit(cb, text, kb)
     await cb.answer()
-
 
 @router.callback_query(F.data == "h:run", IsAdmin())
 async def cb_h_run(cb: CallbackQuery):
@@ -1192,54 +1116,169 @@ async def cb_h_run(cb: CallbackQuery):
     async with _health_lock:
         await cb.answer("Checking… I'll send a message when it is done.")
         ok, bad = await run_health_check()
-    text, kb = await health_view("today")
-    await cb.message.answer(f"✅ Check finished: {ok} working, {bad} broken.\n\n{text}", reply_markup=kb)
+        text, kb = await health_view("today")
+        await cb.message.answer(f"✅ Check finished: {ok} working, {bad} broken.\n\n{text}", reply_markup=kb)
 
+───────────────────────── Detailed analysis (views + success rates per uploader/device) ─────────────────────────
 
-# ───────────────────────── Detailed analysis (views per uploader per day) ─────────────────────────
 A_PAGE = 15
 
-
 async def uploader_views(day) -> list[dict]:
-    """Views of each uploader for `day`, based only on checking_date and checking_time."""
+    """Views and success/failure stats of each uploader for `day`.
+    FIX: Deduplicates multi-device checks by taking the latest successful check per link per day."""
     iso = day.isoformat()
-    # successful checks up to this day, oldest first, for links that were checked on this day
+    
+    # Get the latest successful check per link on this day (deduplicates multi-device checks)
     rows = await db_fetchall(
-        "SELECT c.link_id, c.views, CAST(c.checking_date AS TEXT) AS d, "
+        "SELECT c.link_id, c.views, c.device_serial, "
+        "CAST(c.checking_date AS TEXT) AS d, "
         "CAST(c.checking_time AS TEXT) AS t, "
         "COALESCE(NULLIF(c.uploader, ''), NULLIF(l.uploader, '')) AS uploader "
         "FROM link_checks c JOIN links l ON l.id = c.link_id "
-        "WHERE c.status='done' AND CAST(c.checking_date AS TEXT)<=? AND c.link_id IN "
-        "(SELECT link_id FROM link_checks WHERE status='done' AND CAST(checking_date AS TEXT)=?) "
-        "ORDER BY d, COALESCE(CAST(c.checking_time AS TEXT), ''), c.id", iso, iso)
-
-    base: dict = {}    # last views before this day, or else the first views of this day
-    latest: dict = {}  # last check of this day
+        "WHERE c.status='done' AND CAST(c.checking_date AS TEXT) = ? "
+        "AND c.checked_at = (SELECT MAX(c2.checked_at) FROM link_checks c2 "
+        "                    WHERE c2.link_id = c.link_id AND c2.status='done' "
+        "                    AND CAST(c2.checking_date AS TEXT) = ?) "
+        "ORDER BY d, COALESCE(CAST(c.checking_time AS TEXT), ''), c.id",
+        iso, iso
+    )
+    
+    # Get base views (last successful check before this day)
+    base_rows = await db_fetchall(
+        "SELECT c.link_id, c.views, "
+        "COALESCE(NULLIF(c.uploader, ''), NULLIF(l.uploader, '')) AS uploader "
+        "FROM link_checks c JOIN links l ON l.id = c.link_id "
+        "WHERE c.status='done' AND CAST(c.checking_date AS TEXT) < ? "
+        "AND c.checked_at = (SELECT MAX(c2.checked_at) FROM link_checks c2 "
+        "                    WHERE c2.link_id = c.link_id AND c2.status='done' "
+        "                    AND CAST(c2.checking_date AS TEXT) < ?)",
+        iso, iso
+    )
+    
+    base: dict = {}
+    for r in base_rows:
+        v = views_num(r["views"])
+        if v is not None:
+            base[r["link_id"]] = v
+    
+    # Get failure stats per uploader for this day (count all failed attempts)
+    fail_rows = await db_fetchall(
+        "SELECT COALESCE(NULLIF(c.uploader, ''), NULLIF(l.uploader, '')) AS uploader, "
+        "COUNT(*) as fail_count "
+        "FROM link_checks c JOIN links l ON l.id = c.link_id "
+        "WHERE c.status='failed' AND CAST(c.checking_date AS TEXT) = ? "
+        "GROUP BY uploader",
+        iso
+    )
+    fail_counts = {r["uploader"] or "Unknown": r["fail_count"] for r in fail_rows}
+    
+    # Get success stats per uploader (count all successful attempts, including multi-device)
+    success_rows = await db_fetchall(
+        "SELECT COALESCE(NULLIF(c.uploader, ''), NULLIF(l.uploader, '')) AS uploader, "
+        "COUNT(*) as success_count "
+        "FROM link_checks c JOIN links l ON l.id = c.link_id "
+        "WHERE c.status='done' AND CAST(c.checking_date AS TEXT) = ? "
+        "GROUP BY uploader",
+        iso
+    )
+    success_counts = {r["uploader"] or "Unknown": r["success_count"] for r in success_rows}
+    
+    latest: dict = {}
     for r in rows:
         v = views_num(r["views"])
         if v is None:
             continue
         lid = r["link_id"]
-        if r["d"] < iso:
-            base[lid] = v
-        else:
-            base.setdefault(lid, v)
-            latest[lid] = (r["uploader"] or "Unknown", v, (r["t"] or "")[:5])
-
+        name = r["uploader"] or "Unknown"
+        if lid not in latest:
+            latest[lid] = (name, v, (r["t"] or "")[:5])
+    
     people: dict = {}
     for lid, (name, v, at) in latest.items():
-        p = people.setdefault(name, {"name": name, "links": 0, "views": 0, "gain": 0, "time": at})
+        p = people.setdefault(name, {"name": name, "links": 0, "views": 0, "gain": 0, "time": at, 
+                                      "success": 0, "failed": 0})
         p["time"] = max(p["time"], at)
         p["links"] += 1
         p["views"] += v
-        p["gain"] += v - base[lid]
+        p["gain"] += v - base.get(lid, v)
+        p["success"] = success_counts.get(name, 0)
+        p["failed"] = fail_counts.get(name, 0)
+    
+    # Add uploaders with only failures
+    for name, count in fail_counts.items():
+        if name not in people:
+            people[name] = {"name": name, "links": 0, "views": 0, "gain": 0, "time": "", 
+                           "success": success_counts.get(name, 0), "failed": count}
+    
     return sorted(people.values(), key=lambda p: (p["name"] == "Unknown", p["name"].casefold()))
+
+
+async def device_stats(day) -> list[dict]:
+    """Per-device breakdown for `day` - shows which device checked how many links."""
+    iso = day.isoformat()
+    
+    rows = await db_fetchall(
+        "SELECT c.device_serial, c.status, "
+        "COUNT(*) as count, "
+        "COUNT(DISTINCT c.link_id) as unique_links "
+        "FROM link_checks c "
+        "WHERE CAST(c.checking_date AS TEXT) = ? AND c.device_serial IS NOT NULL "
+        "GROUP BY c.device_serial, c.status "
+        "ORDER BY c.device_serial",
+        iso
+    )
+    
+    devices: dict = {}
+    for r in rows:
+        serial = r["device_serial"] or "Unknown"
+        d = devices.setdefault(serial, {"serial": serial, "success": 0, "failed": 0, "unique_links": 0})
+        if r["status"] == "done":
+            d["success"] = r["count"]
+        else:
+            d["failed"] = r["count"]
+        d["unique_links"] = max(d["unique_links"], r["unique_links"])
+    
+    return sorted(devices.values(), key=lambda d: d["serial"])
+
+
+async def round_stats() -> dict:
+    """Current round progress across all devices."""
+    try:
+        round_row = await db_fetchone("SELECT value FROM run_state WHERE key='round'")
+        current_round = int(round_row["value"]) if round_row else 1
+    except Exception:
+        current_round = 1
+    
+    total = (await db_fetchone("SELECT COUNT(*) c FROM links"))["c"]
+    
+    # Links completed in current round (by any device)
+    completed = (await db_fetchone(
+        "SELECT COUNT(DISTINCT link_id) c FROM link_checks "
+        "WHERE checked_round = ?", current_round
+    ))["c"] if await db_fetchone("SELECT 1 FROM link_checks LIMIT 1") else 0
+    
+    # Per-device progress in current round
+    devices = await db_fetchall(
+        "SELECT device_serial, COUNT(DISTINCT link_id) as checked, "
+        "SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) as success "
+        "FROM link_checks WHERE checked_round = ? AND device_serial IS NOT NULL "
+        "GROUP BY device_serial",
+        current_round
+    )
+    
+    return {
+        "round": current_round,
+        "total": total,
+        "completed": completed,
+        "devices": devices
+    }
 
 
 def analysis_menu() -> InlineKeyboardMarkup:
     today = datetime.now(TZ).date()
     return kb_of(
         [btn("📅 Today", f"a:day:{today}:0"), btn("🗓 Yesterday", f"a:day:{today - timedelta(days=1)}:0")],
+        [btn("📱 Device stats", f"a:devices:{today}"), btn("🔄 Round progress", "a:round")],
         [btn("🔎 Pick a date", f"a:cal:{today:%Y-%m}")],
         [HOME_BTN],
     )
@@ -1253,11 +1292,11 @@ def calendar_kb(month_text: str) -> InlineKeyboardMarkup:
     nav = [btn("◀️", f"a:cal:{prev_first:%Y-%m}"), btn(f"{first:%B %Y}", "noop")]
     if next_first <= today:
         nav.append(btn("▶️", f"a:cal:{next_first:%Y-%m}"))
-    cells = [btn(" ", "noop") for _ in range(first.weekday())]
+    cells = [btn("  ", "noop") for _ in range(first.weekday())]
     for n in range((next_first - first).days):
         d = first + timedelta(days=n)
         cells.append(btn(str(d.day), f"a:day:{d}:0") if d <= today else btn("·", "noop"))
-    cells += [btn(" ", "noop") for _ in range(-len(cells) % 7)]
+    cells += [btn("  ", "noop") for _ in range(-len(cells) % 7)]
     rows = [nav, [btn(x, "noop") for x in ("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")]]
     rows += [cells[i:i + 7] for i in range(0, len(cells), 7)]
     rows.append([btn("⬅️ Back", "a:menu")])
@@ -1270,17 +1309,39 @@ async def analysis_day_view(day_text: str, page: int) -> tuple[str, InlineKeyboa
     people = await uploader_views(day)
     pages = max(1, (len(people) + A_PAGE - 1) // A_PAGE)
     page = min(max(page, 0), pages - 1)
+    
     lines = [f"<b>📈 Analysis · {day:%d %b %Y}</b>", ""]
+    
     if not people:
         lines.append("<i>No successful checks on this date.</i>")
     else:
-        lines += [f"👥 Uploaders: <b>{len(people)}</b> · 🔗 Links: <b>{sum(p['links'] for p in people)}</b>",
-                  f"👁 Total views: <b>{sum(p['views'] for p in people):,}</b> "
-                  f"(<b>{sum(p['gain'] for p in people):+,}</b> gained)", ""]
+        total_links = sum(p['links'] for p in people)
+        total_views = sum(p['views'] for p in people)
+        total_gain = sum(p['gain'] for p in people)
+        total_success = sum(p['success'] for p in people)
+        total_failed = sum(p['failed'] for p in people)
+        total_checks = total_success + total_failed
+        success_rate = round(100 * total_success / total_checks) if total_checks > 0 else 0
+        
+        lines += [
+            f"👥 Uploaders: <b>{len(people)}</b> · 🔗 Links: <b>{total_links}</b>",
+            f"👁 Total views: <b>{total_views:,}</b> (<b>{total_gain:+,}</b> gained)",
+            f"✅ Success: <b>{total_success}</b> · ❌ Failed: <b>{total_failed}</b> · 📊 Rate: <b>{success_rate}%</b>",
+            ""
+        ]
+        
         for i, p in enumerate(people[page * A_PAGE:(page + 1) * A_PAGE], page * A_PAGE + 1):
-            lines.append(f"{i}. <b>{escape(short(p['name'], 40))}</b>\n"
-                         f"    👁 {p['views']:,} ({p['gain']:+,}) · 🔗 {p['links']} · 🕒 {p['time'] or '—'}")
-
+            up_success = p['success']
+            up_failed = p['failed']
+            up_total = up_success + up_failed
+            up_rate = round(100 * up_success / up_total) if up_total > 0 else 0
+            
+            lines.append(
+                f"{i}. <b>{escape(short(p['name'], 40))}</b>\n"
+                f"    👁 {p['views']:,} ({p['gain']:+,}) · 🔗 {p['links']} · 🕒 {p['time'] or '—'}\n"
+                f"    ✅ {up_success} · ❌ {up_failed} · 📊 {up_rate}%"
+            )
+    
     rows = []
     if pages > 1:
         nav = []
@@ -1290,11 +1351,81 @@ async def analysis_day_view(day_text: str, page: int) -> tuple[str, InlineKeyboa
         if page < pages - 1:
             nav.append(btn("▶️", f"a:day:{day}:{page + 1}"))
         rows.append(nav)
+    
     days = [btn("⬅️ Previous day", f"a:day:{day - timedelta(days=1)}:0")]
     if day < today:
         days.append(btn("Next day ➡️", f"a:day:{day + timedelta(days=1)}:0"))
-    rows += [days, [btn("🔎 Pick a date", f"a:cal:{day:%Y-%m}"), btn("⬅️ Back", "a:menu")]]
+    rows += [days, [btn("📱 Device stats", f"a:devices:{day}"), btn("🔎 Pick a date", f"a:cal:{day:%Y-%m}"), btn("⬅️ Back", "a:menu")]]
+    
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def device_stats_view(day_text: str) -> tuple[str, InlineKeyboardMarkup]:
+    """Show per-device breakdown for a specific day."""
+    day = datetime.strptime(day_text, "%Y-%m-%d").date()
+    devices = await device_stats(day)
+    
+    lines = [f"<b>📱 Device Stats · {day:%d %b %Y}</b>", ""]
+    
+    if not devices:
+        lines.append("<i>No device activity on this date.</i>")
+    else:
+        total_success = sum(d['success'] for d in devices)
+        total_failed = sum(d['failed'] for d in devices)
+        total_checks = total_success + total_failed
+        success_rate = round(100 * total_success / total_checks) if total_checks > 0 else 0
+        
+        lines += [
+            f"📱 Active devices: <b>{len(devices)}</b>",
+            f"✅ Total success: <b>{total_success}</b> · ❌ Failed: <b>{total_failed}</b> · 📊 Rate: <b>{success_rate}%</b>",
+            ""
+        ]
+        
+        for i, d in enumerate(devices, 1):
+            dev_success = d['success']
+            dev_failed = d['failed']
+            dev_total = dev_success + dev_failed
+            dev_rate = round(100 * dev_success / dev_total) if dev_total > 0 else 0
+            
+            lines.append(
+                f"{i}. <b>{escape(d['serial'])}</b>\n"
+                f"    ✅ {dev_success} · ❌ {dev_failed} · 📊 {dev_rate}%\n"
+                f"    🔗 {d['unique_links']} unique links"
+            )
+    
+    days = [btn("⬅️ Previous day", f"a:devices:{day - timedelta(days=1)}"), 
+            btn("Today", f"a:devices:{datetime.now(TZ).date()}")]
+    if day < datetime.now(TZ).date():
+        days.append(btn("Next day ➡️", f"a:devices:{day + timedelta(days=1)}"))
+    
+    return "\n".join(lines), kb_of(days, [btn("⬅️ Back", "a:menu")])
+
+
+async def round_progress_view() -> tuple[str, InlineKeyboardMarkup]:
+    """Show current round progress across all devices."""
+    stats = await round_stats()
+    
+    lines = [
+        "<b>🔄 Round Progress</b>",
+        "",
+        f"📍 Current round: <b>{stats['round']}</b>",
+        f"📚 Total links: <b>{stats['total']}</b>",
+        f"✅ Completed: <b>{stats['completed']}</b> ({round(100 * stats['completed'] / stats['total']) if stats['total'] > 0 else 0}%)",
+        ""
+    ]
+    
+    if stats['devices']:
+        lines.append("<b>Per-device progress:</b>")
+        for d in stats['devices']:
+            serial = d['device_serial'] or "Unknown"
+            checked = d['checked']
+            success = d['success']
+            rate = round(100 * success / checked) if checked > 0 else 0
+            lines.append(f"• {escape(serial)}: {checked} checked · ✅ {success} · 📊 {rate}%")
+    else:
+        lines.append("<i>No device activity in current round.</i>")
+    
+    return "\n".join(lines), kb_of([btn("🔄 Refresh", "a:round")], [HOME_BTN])
 
 
 async def analysis_title() -> str:
@@ -1302,11 +1433,17 @@ async def analysis_title() -> str:
     lines = ["<b>📈 Detailed analysis</b>", ""]
     for icon, name, day in (("📅", "Today", today), ("🗓", "Yesterday", today - timedelta(days=1))):
         people = await uploader_views(day)
-        lines.append(f"{icon} {name} total views: <b>{sum(p['views'] for p in people):,}</b> "
-                     f"({sum(p['gain'] for p in people):+,} gained)")
+        total_views = sum(p['views'] for p in people)
+        total_gain = sum(p['gain'] for p in people)
+        total_success = sum(p['success'] for p in people)
+        total_failed = sum(p['failed'] for p in people)
+        total_checks = total_success + total_failed
+        success_rate = round(100 * total_success / total_checks) if total_checks > 0 else 0
+        
+        lines.append(f"{icon} {name}: 👁 <b>{total_views:,}</b> ({total_gain:+,} gained) · 📊 <b>{success_rate}%</b> success rate")
         if people:
             lines.append(f"      🕒 last checked {max(p['time'] for p in people) or '—'}")
-    lines += ["", "Views per uploader. Choose a date."]
+    lines += ["", "Views + success rates per uploader. Choose a date."]
     return "\n".join(lines)
 
 
@@ -1330,7 +1467,22 @@ async def cb_a_day(cb: CallbackQuery):
     await cb.answer()
 
 
-# ───────────────────────── Settings ─────────────────────────
+@router.callback_query(F.data.startswith("a:devices:"), IsAdmin())
+async def cb_a_devices(cb: CallbackQuery):
+    day = cb.data.split(":")[2]
+    text, kb = await device_stats_view(day)
+    await edit(cb, text, kb)
+    await cb.answer()
+
+
+@router.callback_query(F.data == "a:round", IsAdmin())
+async def cb_a_round(cb: CallbackQuery):
+    text, kb = await round_progress_view()
+    await edit(cb, text, kb)
+    await cb.answer()
+
+───────────────────────── Settings ─────────────────────────
+
 async def cfg_view() -> tuple[str, InlineKeyboardMarkup]:
     rows = []
     for key, label in SETTING_LABELS.items():
@@ -1338,25 +1490,23 @@ async def cfg_view() -> tuple[str, InlineKeyboardMarkup]:
     rows.append([HOME_BTN])
     return "<b>⚙️ Settings</b>\nTap to switch ON / OFF.", InlineKeyboardMarkup(inline_keyboard=rows)
 
-
 @router.callback_query(F.data == "cfg:menu", IsAdmin())
 async def cb_cfg_menu(cb: CallbackQuery):
     text, kb = await cfg_view()
     await edit(cb, text, kb)
     await cb.answer()
 
-
 @router.callback_query(F.data.startswith("cfg:tog:"), IsAdmin())
 async def cb_cfg_tog(cb: CallbackQuery):
     key = cb.data.split(":")[2]
     if key in SETTING_LABELS:
         await set_setting(key, "0" if await flag(key) else "1")
-    text, kb = await cfg_view()
-    await edit(cb, text, kb)
+        text, kb = await cfg_view()
+        await edit(cb, text, kb)
     await cb.answer()
 
+───────────────────────── Uploads (must stay LAST) ─────────────────────────
 
-# ───────────────────────── Uploads (must stay LAST) ─────────────────────────
 @router.message(F.chat.type == "private")
 async def on_private_message(message: Message, bot: Bot):
     """Any private message (user or admin) is checked for links and saved if a rule matches."""
