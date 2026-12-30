@@ -231,7 +231,7 @@ URL_RE = re.compile(
 _SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*://", re.I)
 
 def _clean(u: str) -> str:
-   u = u.strip().rstrip('.,;:!?)]}>\'"»')
+    u = u.strip().rstrip('.,;:!?)]}>\'"»')
     if u and not _SCHEME_RE.match(u):
         u = "https://" + u
     return u
@@ -502,7 +502,7 @@ async def process_upload(message: Message, bot: Bot):
 # ───────────────────────── Admin UI helpers ─────────────────────────
 
 class IsAdmin(Filter):
-    async def call(self, event: Message | CallbackQuery) -> bool:
+    async def __call__(self, event: Message | CallbackQuery) -> bool:
         return bool(event.from_user and event.from_user.id in ADMIN_IDS)
 
 class Form(StatesGroup):
@@ -684,7 +684,9 @@ async def msg_test_link(message: Message, state: FSMContext):
 
 @router.callback_query(F.data.startswith("r:open:"), IsAdmin())
 async def cb_r_open(cb: CallbackQuery):
-    rid = int(cb.data.split(":")[2])
+    await show_rule(cb, int(cb.data.split(":")[2]))
+
+async def show_rule(cb: CallbackQuery, rid: int):
     r = await rule_get(rid)
     if not r:
         return await cb.answer("Rule not found.", show_alert=True)
@@ -708,8 +710,9 @@ async def cb_r_tog(cb: CallbackQuery):
     r = await rule_get(rid)
     if r:
         await db_execute("UPDATE link_rules SET enabled=? WHERE id=?", 0 if r["enabled"] else 1, rid)
-        cb.data = f"r:open:{rid}"
-        await cb_r_open(cb)
+        await show_rule(cb, rid)
+    else:
+        await cb.answer("Rule not found.", show_alert=True)
 
 @router.callback_query(F.data.startswith("r:del:"), IsAdmin())
 async def cb_r_del(cb: CallbackQuery):
@@ -1085,18 +1088,15 @@ async def uploader_views(day) -> list[dict]:
     Deduplicates multi-device checks by taking the latest successful check per link per day."""
     iso = day.isoformat()
     
+    # Every check of the day, oldest first, so later rows overwrite earlier ones
     rows = await db_fetchall(
-        "SELECT c.link_id, c.views, c.device_serial, "
-        "CAST(c.checking_date AS TEXT) AS d, "
+        "SELECT c.link_id, c.status, c.views, "
         "CAST(c.checking_time AS TEXT) AS t, "
         "COALESCE(NULLIF(c.uploader, ''), NULLIF(l.uploader, '')) AS uploader "
         "FROM link_checks c JOIN links l ON l.id = c.link_id "
-        "WHERE c.status='done' AND CAST(c.checking_date AS TEXT) = ? "
-        "AND c.checked_at = (SELECT MAX(c2.checked_at) FROM link_checks c2 "
-        "                    WHERE c2.link_id = c.link_id AND c2.status='done' "
-        "                    AND CAST(c2.checking_date AS TEXT) = ?) "
-        "ORDER BY d, COALESCE(CAST(c.checking_time AS TEXT), ''), c.id",
-        iso, iso
+        "WHERE c.status IN ('done', 'failed') AND CAST(c.checking_date AS TEXT) = ? "
+        "ORDER BY c.checked_at, c.id",
+        iso
     )
     
     base_rows = await db_fetchall(
@@ -1116,51 +1116,27 @@ async def uploader_views(day) -> list[dict]:
         if v is not None:
             base[r["link_id"]] = v
     
-    fail_rows = await db_fetchall(
-        "SELECT COALESCE(NULLIF(c.uploader, ''), NULLIF(l.uploader, '')) AS uploader, "
-        "COUNT(*) as fail_count "
-        "FROM link_checks c JOIN links l ON l.id = c.link_id "
-        "WHERE c.status='failed' AND CAST(c.checking_date AS TEXT) = ? "
-        "GROUP BY uploader",
-        iso
-    )
-    fail_counts = {r["uploader"] or "Unknown": r["fail_count"] for r in fail_rows}
-    
-    success_rows = await db_fetchall(
-        "SELECT COALESCE(NULLIF(c.uploader, ''), NULLIF(l.uploader, '')) AS uploader, "
-        "COUNT(*) as success_count "
-        "FROM link_checks c JOIN links l ON l.id = c.link_id "
-        "WHERE c.status='done' AND CAST(c.checking_date AS TEXT) = ? "
-        "GROUP BY uploader",
-        iso
-    )
-    success_counts = {r["uploader"] or "Unknown": r["success_count"] for r in success_rows}
-    
-    latest: dict = {}
+    outcome: dict = {}   # link -> its latest check of the day (success or failed)
+    latest: dict = {}    # link -> its latest successful check that has a view count
     for r in rows:
-        v = views_num(r["views"])
-        if v is None:
-            continue
         lid = r["link_id"]
         name = r["uploader"] or "Unknown"
-        if lid not in latest:
-            latest[lid] = (name, v, (r["t"] or "")[:5])
+        outcome[lid] = (name, r["status"])
+        v = views_num(r["views"]) if r["status"] == "done" else None
+        if v is not None:
+            latest[lid] = (v, (r["t"] or "")[:5])
     
     people: dict = {}
-    for lid, (name, v, at) in latest.items():
-        p = people.setdefault(name, {"name": name, "links": 0, "views": 0, "gain": 0, "time": at, 
-                                      "success": 0, "failed": 0})
-        p["time"] = max(p["time"], at)
-        p["links"] += 1
-        p["views"] += v
-        p["gain"] += v - base.get(lid, v)
-        p["success"] = success_counts.get(name, 0)
-        p["failed"] = fail_counts.get(name, 0)
-    
-    for name, count in fail_counts.items():
-        if name not in people:
-            people[name] = {"name": name, "links": 0, "views": 0, "gain": 0, "time": "", 
-                           "success": success_counts.get(name, 0), "failed": count}
+    for lid, (name, status) in outcome.items():
+        p = people.setdefault(name, {"name": name, "links": 0, "views": 0, "gain": 0, "time": "",
+                                     "success": 0, "failed": 0})
+        p["success" if status == "done" else "failed"] += 1
+        if lid in latest:
+            v, at = latest[lid]
+            p["time"] = max(p["time"], at)
+            p["links"] += 1
+            p["views"] += v
+            p["gain"] += v - base.get(lid, v)
     
     return sorted(people.values(), key=lambda p: (p["name"] == "Unknown", p["name"].casefold()))
 
@@ -1171,8 +1147,7 @@ async def device_stats(day) -> list[dict]:
     
     rows = await db_fetchall(
         "SELECT c.device_serial, c.status, "
-        "COUNT(*) as count, "
-        "COUNT(DISTINCT c.link_id) as unique_links "
+        "COUNT(*) as count "
         "FROM link_checks c "
         "WHERE CAST(c.checking_date AS TEXT) = ? AND c.device_serial IS NOT NULL "
         "GROUP BY c.device_serial, c.status "
@@ -1180,15 +1155,22 @@ async def device_stats(day) -> list[dict]:
         iso
     )
     
+    unique_rows = await db_fetchall(
+        "SELECT device_serial, COUNT(DISTINCT link_id) AS n FROM link_checks "
+        "WHERE CAST(checking_date AS TEXT) = ? AND device_serial IS NOT NULL "
+        "GROUP BY device_serial",
+        iso
+    )
+    unique = {r["device_serial"] or "Unknown": r["n"] for r in unique_rows}
+    
     devices: dict = {}
     for r in rows:
         serial = r["device_serial"] or "Unknown"
-        d = devices.setdefault(serial, {"serial": serial, "success": 0, "failed": 0, "unique_links": 0})
+        d = devices.setdefault(serial, {"serial": serial, "success": 0, "failed": 0, "unique_links": unique.get(serial, 0)})
         if r["status"] == "done":
             d["success"] = r["count"]
         else:
             d["failed"] = r["count"]
-        d["unique_links"] = max(d["unique_links"], r["unique_links"])
     
     return sorted(devices.values(), key=lambda d: d["serial"])
 
@@ -1263,7 +1245,7 @@ async def analysis_day_view(day_text: str, page: int) -> tuple[str, InlineKeyboa
     lines = [f"<b>📈 Analysis · {day:%d %b %Y}</b>", ""]
     
     if not people:
-        lines.append("<i>No successful checks on this date.</i>")
+        lines.append("<i>No checks on this date.</i>")
     else:
         total_links = sum(p['links'] for p in people)
         total_views = sum(p['views'] for p in people)
