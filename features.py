@@ -1,16 +1,5 @@
 """
 Link-collector bot – all logic: database, link detection, admin panel, upload handler.
-How it works
-• ADMIN defines "link rules" (what kind of links the bot accepts):
-🌐 Starts with …   e.g. https://flezen.com/
-🏷 Domain          e.g. flezen.com  (also matches sub.flezen.com)
-✈️ Any Telegram link (t.me / telegram.me / telegram.dog / tg://)
-• ANY user sends a message with links (or forwards a public-channel post).
-Every link is checked against the enabled rules:
-match      → saved to the database (Neon / PostgreSQL, or SQLite locally)
-no match   → rejected
-duplicate  → ignored (links are unique across all users)
-• Only admins can open the panel, change rules, browse / delete / export links.
 """
 import asyncio
 import csv
@@ -24,7 +13,7 @@ from html import escape
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
-import aiohttp  # installed together with aiogram
+import aiohttp
 import aiosqlite
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
@@ -51,10 +40,10 @@ except Exception:
     TZ, TZ_NAME = timezone.utc, "UTC"
 
 DEFAULTS = {
-    "uploads_on": "1",      # 1 = users can upload links
-    "reply_users": "1",     # 1 = bot answers users after an upload
-    "show_rejected": "1",   # 1 = tell users which links were not accepted
-    "notify_admin": "0",    # 1 = admins get a message for every new link
+    "uploads_on": "1",
+    "reply_users": "1",
+    "show_rejected": "1",
+    "notify_admin": "0",
 }
 SETTING_LABELS = {
     "uploads_on": "📥 Accept uploads",
@@ -68,18 +57,14 @@ PAGE = 8
 
 router = Router()
 
-───────────────────────── Database ─────────────────────────
+# ───────────────────────── Database ─────────────────────────
 
-# DATABASE_URL examples:
-# postgresql://user:pass@ep-xxx.neon.tech/neondb?sslmode=require   (Neon / PostgreSQL)
-# sqlite:///links.db                                               (local file)
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 IS_PG = DATABASE_URL.startswith(("postgres://", "postgresql://", "postgresql+asyncpg://"))
 SQLITE_PATH = "links.db"
 
 if IS_PG:
     DATABASE_URL = DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://", 1)
-    # Neon adds channel_binding=require, which asyncpg does not understand
     _u = urlsplit(DATABASE_URL)
     _q = [(k, v) for k, v in parse_qsl(_u.query) if k != "channel_binding"]
     DATABASE_URL = urlunsplit(_u._replace(query=urlencode(_q)))
@@ -91,10 +76,9 @@ else:
             break
     SQLITE_PATH = _p or "links.db"
 
-_pool = None  # asyncpg pool (PostgreSQL only)
+_pool = None
 
 def _pg_sql(sql: str) -> str:
-    """Write SQL with ? placeholders; convert to $1, $2 … for PostgreSQL."""
     out, n = [], 0
     for ch in sql:
         if ch == "?":
@@ -144,8 +128,8 @@ async def init_db():
         import asyncpg
         _pool = await asyncpg.create_pool(
             DATABASE_URL, min_size=1, max_size=5,
-            statement_cache_size=0,                 # safe with Neon's pooled connections
-            max_inactive_connection_lifetime=60,    # drop idle connections before Neon suspends them
+            statement_cache_size=0,
+            max_inactive_connection_lifetime=60,
         )
         pk, big, real = "BIGSERIAL PRIMARY KEY", "BIGINT", "DOUBLE PRECISION"
         log.info("Using PostgreSQL database")
@@ -157,23 +141,15 @@ async def init_db():
     await db_execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     await db_execute(
         f"""CREATE TABLE IF NOT EXISTS link_rules (
-            id {pk},
-            kind TEXT NOT NULL,
-            pattern TEXT NOT NULL,
-            enabled INTEGER NOT NULL DEFAULT 1,
-            created_at {real} NOT NULL
+            id {pk}, kind TEXT NOT NULL, pattern TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1, created_at {real} NOT NULL
         )"""
     )
     await db_execute(
         f"""CREATE TABLE IF NOT EXISTS links (
-            id {pk},
-            url TEXT NOT NULL,
-            norm TEXT NOT NULL UNIQUE,
-            rule_id {big},
-            rule_label TEXT NOT NULL DEFAULT '',
-            user_id {big} NOT NULL,
-            username TEXT,
-            full_name TEXT,
+            id {pk}, url TEXT NOT NULL, norm TEXT NOT NULL UNIQUE,
+            rule_id {big}, rule_label TEXT NOT NULL DEFAULT '',
+            user_id {big} NOT NULL, username TEXT, full_name TEXT,
             created_at {real} NOT NULL
         )"""
     )
@@ -181,58 +157,48 @@ async def init_db():
     await db_execute("CREATE INDEX IF NOT EXISTS idx_links_time ON links(created_at)")
     await db_execute("CREATE INDEX IF NOT EXISTS idx_links_user ON links(user_id)")
     
-    # Result columns, filled in by the click.py automation after it has opened each link.
     for col, typ in (("status", "TEXT"), ("media_name", "TEXT"), ("views", "TEXT"),
                      ("uploaded", "TEXT"), ("processed_at", real), ("checks", "INTEGER"),
                      ("checked_round", "INTEGER")):
         try:
             await db_execute(f"ALTER TABLE links ADD COLUMN {'IF NOT EXISTS ' if IS_PG else ''}{col} {typ}")
         except Exception:
-            pass  # SQLite: the column already exists
+            pass
 
-    # One row per check, so a link that is checked many times a day keeps its whole history.
     await db_execute(
         f"""CREATE TABLE IF NOT EXISTS link_checks (
-            id {pk},
-            link_id {big} NOT NULL,
-            checked_at {real} NOT NULL,
-            status TEXT NOT NULL,
-            media_name TEXT,
-            views TEXT,
-            uploaded TEXT,
-            attempts INTEGER,
-            seconds {real},
-            note TEXT
+            id {pk}, link_id {big} NOT NULL, checked_at {real} NOT NULL,
+            status TEXT NOT NULL, media_name TEXT, views TEXT, uploaded TEXT,
+            attempts INTEGER, seconds {real}, note TEXT
         )"""
     )
     await db_execute("CREATE INDEX IF NOT EXISTS idx_checks_link ON link_checks(link_id, checked_at)")
     await db_execute("CREATE INDEX IF NOT EXISTS idx_checks_time ON link_checks(checked_at)")
     
-    for table, column in (("links", "uploader TEXT"), ("link_checks", "uploader TEXT"),
-                          ("link_checks", "checking_date DATE"), ("link_checks", "checking_time TIME"),
-                          ("link_checks", "device_serial TEXT"), ("link_checks", "checked_round INTEGER")):
+    for table, column in (
+        ("links", "uploader TEXT"),
+        ("link_checks", "uploader TEXT"),
+        ("link_checks", "checking_date DATE"),
+        ("link_checks", "checking_time TIME"),
+        ("link_checks", "device_serial TEXT"),
+        ("link_checks", "checked_round INTEGER"),
+    ):
         try:
             await db_execute(f"ALTER TABLE {table} ADD COLUMN {'IF NOT EXISTS ' if IS_PG else ''}{column}")
         except Exception:
-            pass  # SQLite: the column already exists
+            pass
 
-    # Link health checks done by the bot itself (kept apart from link_checks).
     await db_execute(
         f"""CREATE TABLE IF NOT EXISTS link_health (
-            id {pk},
-            link_id {big} NOT NULL,
-            checked_at {real} NOT NULL,
-            ok INTEGER NOT NULL,
-            note TEXT
+            id {pk}, link_id {big} NOT NULL, checked_at {real} NOT NULL,
+            ok INTEGER NOT NULL, note TEXT
         )"""
     )
     await db_execute("CREATE INDEX IF NOT EXISTS idx_health_time ON link_health(checked_at)")
     
-    # Round state table for automation
     await db_execute(
         f"""CREATE TABLE IF NOT EXISTS run_state (
-            key TEXT PRIMARY KEY,
-            value {big} NOT NULL
+            key TEXT PRIMARY KEY, value {big} NOT NULL
         )"""
     )
 
@@ -242,7 +208,7 @@ async def close_db():
         await _pool.close()
         _pool = None
 
-───────────────────────── Settings ─────────────────────────
+# ───────────────────────── Settings ─────────────────────────
 
 async def get_setting(key: str) -> str:
     row = await db_fetchone("SELECT value FROM settings WHERE key=?", key)
@@ -257,7 +223,7 @@ async def set_setting(key: str, value: str):
 async def flag(key: str) -> bool:
     return (await get_setting(key)) == "1"
 
-───────────────────────── Link detection ─────────────────────────
+# ───────────────────────── Link detection ─────────────────────────
 
 URL_RE = re.compile(
     r"(?i)(?:\b(?:https?|tg)://|\b(?:t.me|telegram.me|telegram.dog)/)[^\s<>"']+"
@@ -271,7 +237,6 @@ def _clean(u: str) -> str:
     return u
 
 def extract_urls(message: Message) -> list[str]:
-    """All links in a message: text, captions, hidden (text_link) links, forwarded channel posts."""
     found: list[str] = []
     for text, ents in ((message.text, message.entities), (message.caption, message.caption_entities)):
         if not text:
@@ -281,7 +246,7 @@ def extract_urls(message: Message) -> list[str]:
                 found.append(e.url)
             elif e.type == "url":
                 found.append(e.extract_from(text))
-    found += URL_RE.findall(text)
+        found += URL_RE.findall(text)
     fo = message.forward_origin
     if fo is not None and getattr(fo, "type", None) == "channel":
         uname_ = getattr(fo.chat, "username", None)
@@ -300,7 +265,6 @@ def extract_urls(message: Message) -> list[str]:
     return out[:MAX_URLS_PER_MESSAGE]
 
 def normalize(url: str) -> str:
-    """Canonical form used for duplicate detection (case/www/http/fragment/trailing slash)."""
     sp = urlsplit(url)
     scheme = sp.scheme.lower()
     if scheme in ("http", "https"):
@@ -335,7 +299,7 @@ def rule_matches(rule: dict, url: str) -> bool:
             return False
         if len(u) == len(p) or "/" in p:
             return True
-        return u[len(p)] in "/?#"   # "flezen.com" must not match "flezen.com.evil.org"
+        return u[len(p)] in "/?#"
     return False
 
 def match_rule(rules: list[dict], url: str) -> dict | None:
@@ -345,7 +309,6 @@ def match_rule(rules: list[dict], url: str) -> dict | None:
     return None
 
 def parse_pattern(kind: str, raw: str) -> str | None:
-    """Validate what the admin typed. Returns the pattern to store, or None if invalid."""
     raw = (raw or "").strip()
     if not raw or re.search(r"\s", raw) or len(raw) > 200:
         return None
@@ -369,7 +332,7 @@ def parse_pattern(kind: str, raw: str) -> str | None:
         return None
     return None
 
-───────────────────────── Rules (DB) ─────────────────────────
+# ───────────────────────── Rules (DB) ─────────────────────────
 
 async def rule_all() -> list[dict]:
     return await db_fetchall("SELECT * FROM link_rules ORDER BY id")
@@ -403,7 +366,7 @@ async def accepted_text() -> str:
         return ""
     return "\n".join(f"• {escape(rule_desc(r))}" for r in rules)
 
-───────────────────────── Helpers ─────────────────────────
+# ───────────────────────── Helpers ─────────────────────────
 
 def short(s: str, n: int) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
@@ -416,10 +379,9 @@ def person(username, full_name, uid) -> str:
     at = f" (@{escape(username)})" if username else ""
     return f"{name}{at} · <code>{uid}</code>"
 
-STATUS_ICON = {"done": "✅", "failed": "❌"}   # anything else = still waiting (⏳)
+STATUS_ICON = {"done": "✅", "failed": "❌"}
 
 def views_num(s) -> int | None:
-    """'1,234' / '1.2K' / '3M' -> a number, so two checks can be compared."""
     m = re.match(r"\s*(\d[\d.,]*)\s*([KMB]?)", str(s or ""), re.I)
     if not m:
         return None
@@ -445,7 +407,6 @@ def pct(ok, total) -> str:
     return f"{round(100 * ok / total)}%" if total else "—"
 
 def result_text(r: dict) -> str:
-    """Latest result of the click.py automation for one link (shown in the link details)."""
     st, n = r.get("status"), r.get("checks") or 0
     when = f"\n🕒 Last check: {fmt_ts(r['processed_at'])} ({ago(r['processed_at'])})" if r.get("processed_at") else ""
     count = f"\n🔁 Checks so far:  <b>{n}</b>" if n else ""
@@ -470,7 +431,7 @@ def time_windows():
         ("All time", 0.0, 4e9),
     ]
 
-───────────────────────── User upload handler ─────────────────────────
+# ───────────────────────── User upload handler ─────────────────────────
 
 async def save_link(url: str, rule: dict, user) -> bool:
     n = await db_execute(
@@ -538,7 +499,7 @@ async def process_upload(message: Message, bot: Bot):
         parts.append(f"🚫 Not accepted: {len(rejected)}")
     await message.answer("\n".join(parts))
 
-───────────────────────── Admin UI helpers ─────────────────────────
+# ───────────────────────── Admin UI helpers ─────────────────────────
 
 class IsAdmin(Filter):
     async def call(self, event: Message | CallbackQuery) -> bool:
@@ -563,7 +524,7 @@ async def edit(cb: CallbackQuery, text: str, kb: InlineKeyboardMarkup):
         if "not modified" not in str(e).lower():
             raise
 
-───────────────────────── Home panel ─────────────────────────
+# ───────────────────────── Home panel ─────────────────────────
 
 async def panel() -> tuple[str, InlineKeyboardMarkup]:
     total = (await db_fetchone("SELECT COUNT(*) c FROM links"))["c"]
@@ -630,7 +591,7 @@ async def cb_home(cb: CallbackQuery, state: FSMContext):
 async def cb_noop(cb: CallbackQuery):
     await cb.answer()
 
-───────────────────────── Link rules ─────────────────────────
+# ───────────────────────── Link rules ─────────────────────────
 
 async def rules_view() -> tuple[str, InlineKeyboardMarkup]:
     rules = await rule_all()
@@ -767,7 +728,7 @@ async def cb_r_delyes(cb: CallbackQuery):
     await edit(cb, "🗑 Rule deleted.\n\n" + text, kb)
     await cb.answer()
 
-───────────────────────── Saved links ─────────────────────────
+# ───────────────────────── Saved links ─────────────────────────
 
 async def links_menu_view() -> tuple[str, InlineKeyboardMarkup]:
     total = (await db_fetchone("SELECT COUNT(*) c FROM links"))["c"]
@@ -861,7 +822,7 @@ async def cb_l_export(cb: CallbackQuery):
     await cb.message.answer_document(BufferedInputFile(data, filename="links.csv"), caption=f"📤 {len(rows)} links")
     await cb.answer()
 
-───────────────────────── Stats ─────────────────────────
+# ───────────────────────── Stats ─────────────────────────
 
 @router.callback_query(F.data == "s:menu", IsAdmin())
 async def cb_stats(cb: CallbackQuery):
@@ -880,12 +841,11 @@ async def cb_stats(cb: CallbackQuery):
     await edit(cb, "\n".join(lines), kb_of([btn("🔄 Refresh", "s:menu")], [HOME_BTN]))
     await cb.answer()
 
-───────────────────────── Check status (history of the click.py automation) ─────────────────────────
+# ───────────────────────── Check status (history of the click.py automation) ─────────────────────────
 
 RECENT = 10
 
 async def history_text(lid: int) -> str:
-    """Last checks of one link, with how its views changed since the check before."""
     rows = await db_fetchall("SELECT * FROM link_checks WHERE link_id=? ORDER BY checked_at DESC, id DESC LIMIT 6", lid)
     if not rows:
         return ""
@@ -1023,15 +983,13 @@ async def cb_c_fail(cb: CallbackQuery):
     await edit(cb, text, kb)
     await cb.answer()
 
-───────────────────────── Link health (plain page requests, nothing is clicked) ─────────────────────────
+# ───────────────────────── Link health (plain page requests, nothing is clicked) ─────────────────────────
 
-# Text that means "this file is gone" on a page that still loads. Add the wording your site uses (lower case).
 DEAD_MARKERS = ("file not found", "file has been deleted", "file was deleted", "link expired")
 HEALTH_PARALLEL = 3
 _health_lock = asyncio.Lock()
 
 async def probe(session: aiohttp.ClientSession, url: str) -> tuple[bool, str]:
-    """(working, reason). Downloads at most 500 KB of the page; no scripts or ads are run."""
     try:
         async with session.get(url) as resp:
             if resp.status >= 400:
@@ -1050,7 +1008,6 @@ async def probe(session: aiohttp.ClientSession, url: str) -> tuple[bool, str]:
         return False, type(e).__name__
 
 async def run_health_check() -> tuple[int, int]:
-    """Check every saved web link once. Returns (working, broken)."""
     links = [r for r in await db_fetchall("SELECT id, url FROM links ORDER BY id")
              if r["url"].lower().startswith(("http://", "https://"))]
     gate = asyncio.Semaphore(HEALTH_PARALLEL)
@@ -1078,7 +1035,7 @@ async def health_view(day_text: str) -> tuple[str, InlineKeyboardMarkup]:
         "FROM link_health h JOIN links l ON l.id = h.link_id "
         "WHERE h.checked_at >=? AND h.checked_at <? ORDER BY h.checked_at, h.id",
         start.timestamp(), (start + timedelta(days=1)).timestamp())
-    latest = {r["link_id"]: r for r in rows}          # a link counts once a day: its last result
+    latest = {r["link_id"]: r for r in rows}
     people: dict = {}
     for r in latest.values():
         p = people.setdefault(r["user_id"], {"r": r, "n": 0, "ok": 0})
@@ -1119,16 +1076,15 @@ async def cb_h_run(cb: CallbackQuery):
         text, kb = await health_view("today")
         await cb.message.answer(f"✅ Check finished: {ok} working, {bad} broken.\n\n{text}", reply_markup=kb)
 
-───────────────────────── Detailed analysis (views + success rates per uploader/device) ─────────────────────────
+# ───────────────────────── Detailed analysis (views + success rates per uploader/device) ─────────────────────────
 
 A_PAGE = 15
 
 async def uploader_views(day) -> list[dict]:
     """Views and success/failure stats of each uploader for `day`.
-    FIX: Deduplicates multi-device checks by taking the latest successful check per link per day."""
+    Deduplicates multi-device checks by taking the latest successful check per link per day."""
     iso = day.isoformat()
     
-    # Get the latest successful check per link on this day (deduplicates multi-device checks)
     rows = await db_fetchall(
         "SELECT c.link_id, c.views, c.device_serial, "
         "CAST(c.checking_date AS TEXT) AS d, "
@@ -1143,7 +1099,6 @@ async def uploader_views(day) -> list[dict]:
         iso, iso
     )
     
-    # Get base views (last successful check before this day)
     base_rows = await db_fetchall(
         "SELECT c.link_id, c.views, "
         "COALESCE(NULLIF(c.uploader, ''), NULLIF(l.uploader, '')) AS uploader "
@@ -1161,7 +1116,6 @@ async def uploader_views(day) -> list[dict]:
         if v is not None:
             base[r["link_id"]] = v
     
-    # Get failure stats per uploader for this day (count all failed attempts)
     fail_rows = await db_fetchall(
         "SELECT COALESCE(NULLIF(c.uploader, ''), NULLIF(l.uploader, '')) AS uploader, "
         "COUNT(*) as fail_count "
@@ -1172,7 +1126,6 @@ async def uploader_views(day) -> list[dict]:
     )
     fail_counts = {r["uploader"] or "Unknown": r["fail_count"] for r in fail_rows}
     
-    # Get success stats per uploader (count all successful attempts, including multi-device)
     success_rows = await db_fetchall(
         "SELECT COALESCE(NULLIF(c.uploader, ''), NULLIF(l.uploader, '')) AS uploader, "
         "COUNT(*) as success_count "
@@ -1204,7 +1157,6 @@ async def uploader_views(day) -> list[dict]:
         p["success"] = success_counts.get(name, 0)
         p["failed"] = fail_counts.get(name, 0)
     
-    # Add uploaders with only failures
     for name, count in fail_counts.items():
         if name not in people:
             people[name] = {"name": name, "links": 0, "views": 0, "gain": 0, "time": "", 
@@ -1214,7 +1166,7 @@ async def uploader_views(day) -> list[dict]:
 
 
 async def device_stats(day) -> list[dict]:
-    """Per-device breakdown for `day` - shows which device checked how many links."""
+    """Per-device breakdown for `day`."""
     iso = day.isoformat()
     
     rows = await db_fetchall(
@@ -1251,13 +1203,11 @@ async def round_stats() -> dict:
     
     total = (await db_fetchone("SELECT COUNT(*) c FROM links"))["c"]
     
-    # Links completed in current round (by any device)
     completed = (await db_fetchone(
         "SELECT COUNT(DISTINCT link_id) c FROM link_checks "
         "WHERE checked_round = ?", current_round
     ))["c"] if await db_fetchone("SELECT 1 FROM link_checks LIMIT 1") else 0
     
-    # Per-device progress in current round
     devices = await db_fetchall(
         "SELECT device_serial, COUNT(DISTINCT link_id) as checked, "
         "SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) as success "
@@ -1361,7 +1311,6 @@ async def analysis_day_view(day_text: str, page: int) -> tuple[str, InlineKeyboa
 
 
 async def device_stats_view(day_text: str) -> tuple[str, InlineKeyboardMarkup]:
-    """Show per-device breakdown for a specific day."""
     day = datetime.strptime(day_text, "%Y-%m-%d").date()
     devices = await device_stats(day)
     
@@ -1402,7 +1351,6 @@ async def device_stats_view(day_text: str) -> tuple[str, InlineKeyboardMarkup]:
 
 
 async def round_progress_view() -> tuple[str, InlineKeyboardMarkup]:
-    """Show current round progress across all devices."""
     stats = await round_stats()
     
     lines = [
@@ -1481,7 +1429,7 @@ async def cb_a_round(cb: CallbackQuery):
     await edit(cb, text, kb)
     await cb.answer()
 
-───────────────────────── Settings ─────────────────────────
+# ───────────────────────── Settings ─────────────────────────
 
 async def cfg_view() -> tuple[str, InlineKeyboardMarkup]:
     rows = []
@@ -1505,11 +1453,10 @@ async def cb_cfg_tog(cb: CallbackQuery):
         await edit(cb, text, kb)
     await cb.answer()
 
-───────────────────────── Uploads (must stay LAST) ─────────────────────────
+# ───────────────────────── Uploads (must stay LAST) ─────────────────────────
 
 @router.message(F.chat.type == "private")
 async def on_private_message(message: Message, bot: Bot):
-    """Any private message (user or admin) is checked for links and saved if a rule matches."""
     if not message.from_user or message.from_user.is_bot:
         return
     try:
