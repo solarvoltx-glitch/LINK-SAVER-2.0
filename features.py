@@ -231,7 +231,7 @@ URL_RE = re.compile(
 _SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*://", re.I)
 
 def _clean(u: str) -> str:
-    u = u.strip().rstrip(".,;:!?)]}>'"»")
+   u = u.strip().rstrip('.,;:!?)]}>\'"»')
     if u and not _SCHEME_RE.match(u):
         u = "https://" + u
     return u
