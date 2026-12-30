@@ -549,8 +549,8 @@ async def panel() -> tuple[str, InlineKeyboardMarkup]:
         [btn("🧩 Link rules", "r:menu"), btn("📚 Saved links", "l:menu")],
         [btn("🔍 Check status", "c:menu"), btn("🩺 Link health", "h:day:today")],
         [btn("📊 Stats", "s:menu"), btn("⚙️ Settings", "cfg:menu")],
-        [btn("📈 Detailed analysis", "a:menu"), btn("⛏ Miners", f"a:devices:{datetime.now(TZ).date()}:h")],
-        [btn("🧑‍💻 Working today", f"w:day:{datetime.now(TZ).date()}:0")],
+        [btn("📈 Detailed analysis", "a:menu"), btn("👁 Views", f"a:devices:{datetime.now(TZ).date()}:h")],
+        [btn("⛏ Miners", f"w:day:{datetime.now(TZ).date()}:0")],
         [btn("🔄 Refresh", "home")],
     )
     return text, kb
@@ -1252,7 +1252,7 @@ def analysis_menu() -> InlineKeyboardMarkup:
     today = datetime.now(TZ).date()
     return kb_of(
         [btn("📅 Today", f"a:day:{today}:0"), btn("🗓 Yesterday", f"a:day:{today - timedelta(days=1)}:0")],
-        [btn("⛏ Miners", f"a:devices:{today}:a"), btn("🔄 Round progress", "a:round")],
+        [btn("👁 Views", f"a:devices:{today}:a"), btn("🔄 Round progress", "a:round")],
         [btn("🔎 Pick a date", f"a:cal:{today:%Y-%m}")],
         [HOME_BTN],
     )
@@ -1329,7 +1329,7 @@ async def analysis_day_view(day_text: str, page: int) -> tuple[str, InlineKeyboa
     days = [btn("⬅️ Previous day", f"a:day:{day - timedelta(days=1)}:0")]
     if day < today:
         days.append(btn("Next day ➡️", f"a:day:{day + timedelta(days=1)}:0"))
-    rows += [days, [btn("⛏ Miners", f"a:devices:{day}:a"), btn("🔎 Pick a date", f"a:cal:{day:%Y-%m}"), btn("⬅️ Back", "a:menu")]]
+    rows += [days, [btn("👁 Views", f"a:devices:{day}:a"), btn("🔎 Pick a date", f"a:cal:{day:%Y-%m}"), btn("⬅️ Back", "a:menu")]]
     
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -1338,10 +1338,10 @@ async def device_stats_view(day_text: str, origin: str = "a") -> tuple[str, Inli
     day = datetime.strptime(day_text, "%Y-%m-%d").date()
     devices = await device_stats(day)
     
-    lines = [f"<b>⛏ Miners · {day:%d %b %Y}</b>", ""]
+    lines = [f"<b>👁 Views · {day:%d %b %Y}</b>", ""]
     
     if not devices:
-        lines.append("<i>No miner activity on this date.</i>")
+        lines.append("<i>No device activity on this date.</i>")
     else:
         total_success = sum(d['success'] for d in devices)
         total_failed = sum(d['failed'] for d in devices)
@@ -1349,7 +1349,7 @@ async def device_stats_view(day_text: str, origin: str = "a") -> tuple[str, Inli
         success_rate = round(100 * total_success / total_checks) if total_checks > 0 else 0
         
         lines += [
-            f"⛏ Active miners: <b>{len(devices)}</b>",
+            f"📱 Active devices: <b>{len(devices)}</b>",
             f"✅ Total success: <b>{total_success}</b> · ❌ Failed: <b>{total_failed}</b> · 📊 Rate: <b>{success_rate}%</b>",
             "<i>links checked (+views gained)</i>",
             ""
@@ -1455,50 +1455,56 @@ async def cb_a_round(cb: CallbackQuery):
 
 # ───────────────────────── Working today ─────────────────────────
 
-async def working_view(day_text: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
+async def working_view(day_text: str, page: int = 0, by_member: bool = False) -> tuple[str, InlineKeyboardMarkup]:
     day = datetime.strptime(day_text, "%Y-%m-%d").date()
     today = datetime.now(TZ).date()
     people = await working_stats(day)
     pages = max(1, (len(people) + PAGE - 1) // PAGE)
     page = min(max(page, 0), pages - 1)
-    title = "Working today" if day == today else "Working"
-    lines = [f"<b>🧑‍💻 {title} · {day:%d %b %Y}</b>", "<i>Successful link checks</i>", ""]
+    kind = "mem" if by_member else "day"
+    title = "Miners · by member" if by_member else "Miners"
+    lines = [f"<b>⛏ {title} · {day:%d %b %Y}</b>", "<i>Successful link checks</i>", ""]
+
+    totals: dict = {}
+    for p in people:
+        for serial, n in p["devices"].items():
+            totals[serial] = totals.get(serial, 0) + n
 
     if not people:
         lines.append("<i>No successful checks on this date.</i>")
-    else:
-        totals: dict = {}
-        for p in people:
-            for serial, n in p["devices"].items():
-                totals[serial] = totals.get(serial, 0) + n
+    elif by_member:
         for p in people[page * PAGE:(page + 1) * PAGE]:
             lines.append(f"👤 <b>{escape(short(p['name'], 40))}</b> — <b>{p['total']}</b>")
             lines += [f"    📱 {escape(d)}: {n}" for d, n in sorted(p["devices"].items())]
-        lines += ["", "<b>All members, by device</b>"]
+    else:
+        lines.append("<b>All members, by device</b>")
         lines += [f"📱 {escape(d)}: {n}" for d, n in sorted(totals.items())]
+    if people:
         lines += ["", f"✅ <b>Total: {sum(totals.values())}</b>"]
 
     rows = []
-    if pages > 1:
+    if by_member and pages > 1:
         nav = []
         if page > 0:
-            nav.append(btn("◀️", f"w:day:{day}:{page - 1}"))
+            nav.append(btn("◀️", f"w:mem:{day}:{page - 1}"))
         nav.append(btn(f"{page + 1}/{pages}", "noop"))
         if page < pages - 1:
-            nav.append(btn("▶️", f"w:day:{day}:{page + 1}"))
+            nav.append(btn("▶️", f"w:mem:{day}:{page + 1}"))
         rows.append(nav)
-    days = [btn("⬅️ Previous day", f"w:day:{day - timedelta(days=1)}:0"),
-            btn("Today", f"w:day:{today}:0")]
+    if people and not by_member:
+        rows.append([btn("👥 Member breakdown", f"w:mem:{day}:0")])
+    days = [btn("⬅️ Previous day", f"w:{kind}:{day - timedelta(days=1)}:0"),
+            btn("Today", f"w:{kind}:{today}:0")]
     if day < today:
-        days.append(btn("Next day ➡️", f"w:day:{day + timedelta(days=1)}:0"))
-    rows += [days, [HOME_BTN]]
+        days.append(btn("Next day ➡️", f"w:{kind}:{day + timedelta(days=1)}:0"))
+    rows += [days, [btn("⬅️ Back", f"w:day:{day}:0") if by_member else HOME_BTN]]
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-@router.callback_query(F.data.startswith("w:day:"), IsAdmin())
+@router.callback_query(F.data.startswith("w:day:") | F.data.startswith("w:mem:"), IsAdmin())
 async def cb_w_day(cb: CallbackQuery):
-    _, _, day, page = cb.data.split(":")
-    text, kb = await working_view(day, int(page))
+    _, kind, day, page = cb.data.split(":")
+    text, kb = await working_view(day, int(page), kind == "mem")
     await edit(cb, text, kb)
     await cb.answer()
 
