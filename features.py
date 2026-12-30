@@ -549,7 +549,7 @@ async def panel() -> tuple[str, InlineKeyboardMarkup]:
         [btn("🧩 Link rules", "r:menu"), btn("📚 Saved links", "l:menu")],
         [btn("🔍 Check status", "c:menu"), btn("🩺 Link health", "h:day:today")],
         [btn("📊 Stats", "s:menu"), btn("⚙️ Settings", "cfg:menu")],
-        [btn("📈 Detailed analysis", "a:menu")],
+        [btn("📈 Detailed analysis", "a:menu"), btn("⛏ Miners", f"a:devices:{datetime.now(TZ).date()}:h")],
         [btn("🔄 Refresh", "home")],
     )
     return text, kb
@@ -1083,6 +1083,22 @@ async def cb_h_run(cb: CallbackQuery):
 
 A_PAGE = 15
 
+async def views_before(iso: str) -> dict:
+    """Each link's view count at its last successful check before the date `iso`."""
+    rows = await db_fetchall(
+        "SELECT link_id, views FROM link_checks "
+        "WHERE status='done' AND CAST(checking_date AS TEXT) < ? "
+        "ORDER BY checked_at, id",
+        iso
+    )
+    base: dict = {}
+    for r in rows:
+        v = views_num(r["views"])
+        if v is not None:
+            base[r["link_id"]] = v
+    return base
+
+
 async def uploader_views(day) -> list[dict]:
     """Views and success/failure stats of each uploader for `day`.
     Deduplicates multi-device checks by taking the latest successful check per link per day."""
@@ -1099,22 +1115,7 @@ async def uploader_views(day) -> list[dict]:
         iso
     )
     
-    base_rows = await db_fetchall(
-        "SELECT c.link_id, c.views, "
-        "COALESCE(NULLIF(c.uploader, ''), NULLIF(l.uploader, '')) AS uploader "
-        "FROM link_checks c JOIN links l ON l.id = c.link_id "
-        "WHERE c.status='done' AND CAST(c.checking_date AS TEXT) < ? "
-        "AND c.checked_at = (SELECT MAX(c2.checked_at) FROM link_checks c2 "
-        "                    WHERE c2.link_id = c.link_id AND c2.status='done' "
-        "                    AND CAST(c2.checking_date AS TEXT) < ?)",
-        iso, iso
-    )
-    
-    base: dict = {}
-    for r in base_rows:
-        v = views_num(r["views"])
-        if v is not None:
-            base[r["link_id"]] = v
+    base = await views_before(iso)
     
     outcome: dict = {}   # link -> its latest check of the day (success or failed)
     latest: dict = {}    # link -> its latest successful check that has a view count
@@ -1172,6 +1173,27 @@ async def device_stats(day) -> list[dict]:
         else:
             d["failed"] = r["count"]
     
+    # A link's gain goes to the device that made its latest successful check of the day,
+    # so a link checked by several devices is never counted twice
+    done_rows = await db_fetchall(
+        "SELECT link_id, views, device_serial FROM link_checks "
+        "WHERE status='done' AND CAST(checking_date AS TEXT) = ? "
+        "ORDER BY checked_at, id",
+        iso
+    )
+    latest: dict = {}
+    for r in done_rows:
+        v = views_num(r["views"])
+        if v is not None:
+            latest[r["link_id"]] = (r["device_serial"], v)
+    
+    base = await views_before(iso)
+    for d in devices.values():
+        d["gain"] = 0
+    for lid, (serial, v) in latest.items():
+        if serial in devices:
+            devices[serial]["gain"] += v - base.get(lid, v)
+    
     return sorted(devices.values(), key=lambda d: d["serial"])
 
 
@@ -1210,7 +1232,7 @@ def analysis_menu() -> InlineKeyboardMarkup:
     today = datetime.now(TZ).date()
     return kb_of(
         [btn("📅 Today", f"a:day:{today}:0"), btn("🗓 Yesterday", f"a:day:{today - timedelta(days=1)}:0")],
-        [btn("📱 Device stats", f"a:devices:{today}"), btn("🔄 Round progress", "a:round")],
+        [btn("⛏ Miners", f"a:devices:{today}:a"), btn("🔄 Round progress", "a:round")],
         [btn("🔎 Pick a date", f"a:cal:{today:%Y-%m}")],
         [HOME_BTN],
     )
@@ -1287,19 +1309,19 @@ async def analysis_day_view(day_text: str, page: int) -> tuple[str, InlineKeyboa
     days = [btn("⬅️ Previous day", f"a:day:{day - timedelta(days=1)}:0")]
     if day < today:
         days.append(btn("Next day ➡️", f"a:day:{day + timedelta(days=1)}:0"))
-    rows += [days, [btn("📱 Device stats", f"a:devices:{day}"), btn("🔎 Pick a date", f"a:cal:{day:%Y-%m}"), btn("⬅️ Back", "a:menu")]]
+    rows += [days, [btn("⛏ Miners", f"a:devices:{day}:a"), btn("🔎 Pick a date", f"a:cal:{day:%Y-%m}"), btn("⬅️ Back", "a:menu")]]
     
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def device_stats_view(day_text: str) -> tuple[str, InlineKeyboardMarkup]:
+async def device_stats_view(day_text: str, origin: str = "a") -> tuple[str, InlineKeyboardMarkup]:
     day = datetime.strptime(day_text, "%Y-%m-%d").date()
     devices = await device_stats(day)
     
-    lines = [f"<b>📱 Device Stats · {day:%d %b %Y}</b>", ""]
+    lines = [f"<b>⛏ Miners · {day:%d %b %Y}</b>", ""]
     
     if not devices:
-        lines.append("<i>No device activity on this date.</i>")
+        lines.append("<i>No miner activity on this date.</i>")
     else:
         total_success = sum(d['success'] for d in devices)
         total_failed = sum(d['failed'] for d in devices)
@@ -1307,8 +1329,9 @@ async def device_stats_view(day_text: str) -> tuple[str, InlineKeyboardMarkup]:
         success_rate = round(100 * total_success / total_checks) if total_checks > 0 else 0
         
         lines += [
-            f"📱 Active devices: <b>{len(devices)}</b>",
+            f"⛏ Active miners: <b>{len(devices)}</b>",
             f"✅ Total success: <b>{total_success}</b> · ❌ Failed: <b>{total_failed}</b> · 📊 Rate: <b>{success_rate}%</b>",
+            "<i>links checked (+views gained)</i>",
             ""
         ]
         
@@ -1319,17 +1342,16 @@ async def device_stats_view(day_text: str) -> tuple[str, InlineKeyboardMarkup]:
             dev_rate = round(100 * dev_success / dev_total) if dev_total > 0 else 0
             
             lines.append(
-                f"{i}. <b>{escape(d['serial'])}</b>\n"
-                f"    ✅ {dev_success} · ❌ {dev_failed} · 📊 {dev_rate}%\n"
-                f"    🔗 {d['unique_links']} unique links"
+                f"{i}. <b>{escape(d['serial'])}</b> — <b>{d['unique_links']}</b> ({d['gain']:+,})\n"
+                f"    ✅ {dev_success} · ❌ {dev_failed} · 📊 {dev_rate}%"
             )
     
-    days = [btn("⬅️ Previous day", f"a:devices:{day - timedelta(days=1)}"), 
-            btn("Today", f"a:devices:{datetime.now(TZ).date()}")]
+    days = [btn("⬅️ Previous day", f"a:devices:{day - timedelta(days=1)}:{origin}"), 
+            btn("Today", f"a:devices:{datetime.now(TZ).date()}:{origin}")]
     if day < datetime.now(TZ).date():
-        days.append(btn("Next day ➡️", f"a:devices:{day + timedelta(days=1)}"))
+        days.append(btn("Next day ➡️", f"a:devices:{day + timedelta(days=1)}:{origin}"))
     
-    return "\n".join(lines), kb_of(days, [btn("⬅️ Back", "a:menu")])
+    return "\n".join(lines), kb_of(days, [btn("⬅️ Back", "home" if origin == "h" else "a:menu")])
 
 
 async def round_progress_view() -> tuple[str, InlineKeyboardMarkup]:
@@ -1399,8 +1421,8 @@ async def cb_a_day(cb: CallbackQuery):
 
 @router.callback_query(F.data.startswith("a:devices:"), IsAdmin())
 async def cb_a_devices(cb: CallbackQuery):
-    day = cb.data.split(":")[2]
-    text, kb = await device_stats_view(day)
+    parts = cb.data.split(":")
+    text, kb = await device_stats_view(parts[2], parts[3] if len(parts) > 3 else "a")
     await edit(cb, text, kb)
     await cb.answer()
 
