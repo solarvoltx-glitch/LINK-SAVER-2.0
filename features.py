@@ -516,6 +516,8 @@ def kb_of(*rows) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[list(r) for r in rows])
 
 HOME_BTN = btn("⬅️ Back", "home")
+STATS_BACK = btn("⬅️ Back", "m:stats")
+MORE_BACK = btn("⬅️ Back", "m:more")
 
 async def edit(cb: CallbackQuery, text: str, kb: InlineKeyboardMarkup):
     try:
@@ -546,11 +548,10 @@ async def panel() -> tuple[str, InlineKeyboardMarkup]:
         + ("<b>Accepted links</b>\n" + (await accepted_text()) if on else "⚠️ No active rule yet – add one in  <b>Link rules</b>.")
     )
     kb = kb_of(
-        [btn("🧩 Link rules", "r:menu"), btn("📚 Saved links", "l:menu")],
-        [btn("🔍 Check status", "c:menu"), btn("🩺 Link health", "h:day:today")],
-        [btn("📊 Stats", "s:menu"), btn("⚙️ Settings", "cfg:menu")],
-        [btn("📈 Detailed analysis", "a:menu"), btn("👁 Views", f"a:devices:{datetime.now(TZ).date()}:h")],
-        [btn("⛏ Miners", f"w:day:{datetime.now(TZ).date()}:0")],
+        [btn("👁 Views", f"a:devices:{datetime.now(TZ).date()}:h"),
+         btn("⛏ Miners", f"w:day:{datetime.now(TZ).date()}:0")],
+        [btn("📊 Stats & analysis", "m:stats")],
+        [btn("🗂 More", "m:more")],
         [btn("🔄 Refresh", "home")],
     )
     return text, kb
@@ -592,6 +593,28 @@ async def cb_home(cb: CallbackQuery, state: FSMContext):
 async def cb_noop(cb: CallbackQuery):
     await cb.answer()
 
+# ───────────────────────── Sub menus ─────────────────────────
+
+@router.callback_query(F.data == "m:stats", IsAdmin())
+async def cb_m_stats(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await edit(cb, "<b>📊 Stats & analysis</b>", kb_of(
+        [btn("📊 Stats", "s:menu"), btn("📈 Detailed analysis", "a:menu")],
+        [HOME_BTN],
+    ))
+    await cb.answer()
+
+@router.callback_query(F.data == "m:more", IsAdmin())
+async def cb_m_more(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await edit(cb, "<b>🗂 More</b>", kb_of(
+        [btn("🧩 Link rules", "r:menu"), btn("📚 Saved links", "l:menu")],
+        [btn("🔍 Check status", "c:menu"), btn("🩺 Link health", "h:day:today")],
+        [btn("⚙️ Settings", "cfg:menu")],
+        [HOME_BTN],
+    ))
+    await cb.answer()
+
 # ───────────────────────── Link rules ─────────────────────────
 
 async def rules_view() -> tuple[str, InlineKeyboardMarkup]:
@@ -606,7 +629,7 @@ async def rules_view() -> tuple[str, InlineKeyboardMarkup]:
     rows = [[btn(f"{'🟢' if r['enabled'] else '⚪'} {short(rule_label(r), 30)} · {counts.get(r['id'], 0)}", f"r:open:{r['id']}")]
             for r in rules]
     rows.append([btn("➕ Add rule", "r:add"), btn("🧪 Test a link", "r:test")])
-    rows.append([HOME_BTN])
+    rows.append([MORE_BACK])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 @router.callback_query(F.data == "r:menu", IsAdmin())
@@ -744,7 +767,7 @@ async def links_menu_view() -> tuple[str, InlineKeyboardMarkup]:
         if b["rule_id"] is not None:
             rows.append([btn(f"{short(b['label'], 32)} · {b['c']}", f"l:list:{b['rule_id']}:0")])
     rows.append([btn("📤 Export all (CSV)", "l:export:0")])
-    rows.append([HOME_BTN])
+    rows.append([MORE_BACK])
     return "<b>📚 Saved links</b>\nPick a group to browse.", InlineKeyboardMarkup(inline_keyboard=rows)
 
 @router.callback_query(F.data == "l:menu", IsAdmin())
@@ -842,7 +865,7 @@ async def cb_stats(cb: CallbackQuery):
     if top:
         lines += ["", "<b>🏆 Top uploaders</b>"]
         lines += [f"{i}. {person(t['u'], t['n'], t['user_id'])} —  <b>{t['c']}</b>" for i, t in enumerate(top, 1)]
-    await edit(cb, "\n".join(lines), kb_of([btn("🔄 Refresh", "s:menu")], [HOME_BTN]))
+    await edit(cb, "\n".join(lines), kb_of([btn("🔄 Refresh", "s:menu")], [STATS_BACK]))
     await cb.answer()
 
 # ───────────────────────── Check status (history of the click.py automation) ─────────────────────────
@@ -888,7 +911,7 @@ async def checks_view() -> tuple[str, InlineKeyboardMarkup]:
         [btn("📅 Daily history", "c:days"), btn("🕒 Recent checks", "c:recent:0")],
         [btn("❌ Failing links", "c:fail:0")],
         [btn("🔄 Refresh", "c:menu")],
-        [HOME_BTN],
+        [MORE_BACK],
     )
     return "\n".join(lines), kb
 
@@ -1062,7 +1085,7 @@ async def health_view(day_text: str) -> tuple[str, InlineKeyboardMarkup]:
     nav = [btn("◀️", f"h:day:{day - timedelta(days=1)}"), btn("Today", "h:day:today")]
     if day < today:
         nav.append(btn("▶️", f"h:day:{day + timedelta(days=1)}"))
-    return "\n".join(lines), kb_of(nav, [btn("▶️ Check all links now", "h:run")], [HOME_BTN])
+    return "\n".join(lines), kb_of(nav, [btn("▶️ Check all links now", "h:run")], [MORE_BACK])
 
 @router.callback_query(F.data.startswith("h:day:"), IsAdmin())
 async def cb_h_day(cb: CallbackQuery):
@@ -1254,7 +1277,7 @@ def analysis_menu() -> InlineKeyboardMarkup:
         [btn("📅 Today", f"a:day:{today}:0"), btn("🗓 Yesterday", f"a:day:{today - timedelta(days=1)}:0")],
         [btn("👁 Views", f"a:devices:{today}:a"), btn("🔄 Round progress", "a:round")],
         [btn("🔎 Pick a date", f"a:cal:{today:%Y-%m}")],
-        [HOME_BTN],
+        [STATS_BACK],
     )
 
 
@@ -1397,7 +1420,7 @@ async def round_progress_view() -> tuple[str, InlineKeyboardMarkup]:
     else:
         lines.append("<i>No device activity in current round.</i>")
     
-    return "\n".join(lines), kb_of([btn("🔄 Refresh", "a:round")], [HOME_BTN])
+    return "\n".join(lines), kb_of([btn("🔄 Refresh", "a:round")], [btn("⬅️ Back", "a:menu")])
 
 
 async def analysis_title() -> str:
@@ -1514,7 +1537,7 @@ async def cfg_view() -> tuple[str, InlineKeyboardMarkup]:
     rows = []
     for key, label in SETTING_LABELS.items():
         rows.append([btn(f"{'✅' if await flag(key) else '⬜'} {label}", f"cfg:tog:{key}")])
-    rows.append([HOME_BTN])
+    rows.append([MORE_BACK])
     return "<b>⚙️ Settings</b>\nTap to switch ON / OFF.", InlineKeyboardMarkup(inline_keyboard=rows)
 
 @router.callback_query(F.data == "cfg:menu", IsAdmin())
