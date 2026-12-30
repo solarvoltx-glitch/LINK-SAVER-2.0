@@ -550,6 +550,7 @@ async def panel() -> tuple[str, InlineKeyboardMarkup]:
         [btn("🔍 Check status", "c:menu"), btn("🩺 Link health", "h:day:today")],
         [btn("📊 Stats", "s:menu"), btn("⚙️ Settings", "cfg:menu")],
         [btn("📈 Detailed analysis", "a:menu"), btn("⛏ Miners", f"a:devices:{datetime.now(TZ).date()}:h")],
+        [btn("🧑‍💻 Working today", f"w:day:{datetime.now(TZ).date()}:0")],
         [btn("🔄 Refresh", "home")],
     )
     return text, kb
@@ -1197,6 +1198,25 @@ async def device_stats(day) -> list[dict]:
     return sorted(devices.values(), key=lambda d: d["serial"])
 
 
+async def working_stats(day) -> list[dict]:
+    """Successful checks on `day` per member (uploader), split by device."""
+    rows = await db_fetchall(
+        "SELECT COALESCE(NULLIF(c.uploader, ''), NULLIF(l.uploader, '')) AS uploader, "
+        "c.device_serial "
+        "FROM link_checks c JOIN links l ON l.id = c.link_id "
+        "WHERE c.status='done' AND CAST(c.checking_date AS TEXT) = ?",
+        day.isoformat()
+    )
+    people: dict = {}
+    for r in rows:
+        name = r["uploader"] or "Unknown"
+        serial = r["device_serial"] or "Unknown"
+        p = people.setdefault(name, {"name": name, "total": 0, "devices": {}})
+        p["total"] += 1
+        p["devices"][serial] = p["devices"].get(serial, 0) + 1
+    return sorted(people.values(), key=lambda p: (p["name"] == "Unknown", p["name"].casefold()))
+
+
 async def round_stats() -> dict:
     """Current round progress across all devices."""
     try:
@@ -1430,6 +1450,55 @@ async def cb_a_devices(cb: CallbackQuery):
 @router.callback_query(F.data == "a:round", IsAdmin())
 async def cb_a_round(cb: CallbackQuery):
     text, kb = await round_progress_view()
+    await edit(cb, text, kb)
+    await cb.answer()
+
+# ───────────────────────── Working today ─────────────────────────
+
+async def working_view(day_text: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
+    day = datetime.strptime(day_text, "%Y-%m-%d").date()
+    today = datetime.now(TZ).date()
+    people = await working_stats(day)
+    pages = max(1, (len(people) + PAGE - 1) // PAGE)
+    page = min(max(page, 0), pages - 1)
+    title = "Working today" if day == today else "Working"
+    lines = [f"<b>🧑‍💻 {title} · {day:%d %b %Y}</b>", "<i>Successful link checks</i>", ""]
+
+    if not people:
+        lines.append("<i>No successful checks on this date.</i>")
+    else:
+        totals: dict = {}
+        for p in people:
+            for serial, n in p["devices"].items():
+                totals[serial] = totals.get(serial, 0) + n
+        for p in people[page * PAGE:(page + 1) * PAGE]:
+            lines.append(f"👤 <b>{escape(short(p['name'], 40))}</b> — <b>{p['total']}</b>")
+            lines += [f"    📱 {escape(d)}: {n}" for d, n in sorted(p["devices"].items())]
+        lines += ["", "<b>All members, by device</b>"]
+        lines += [f"📱 {escape(d)}: {n}" for d, n in sorted(totals.items())]
+        lines += ["", f"✅ <b>Total: {sum(totals.values())}</b>"]
+
+    rows = []
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(btn("◀️", f"w:day:{day}:{page - 1}"))
+        nav.append(btn(f"{page + 1}/{pages}", "noop"))
+        if page < pages - 1:
+            nav.append(btn("▶️", f"w:day:{day}:{page + 1}"))
+        rows.append(nav)
+    days = [btn("⬅️ Previous day", f"w:day:{day - timedelta(days=1)}:0"),
+            btn("Today", f"w:day:{today}:0")]
+    if day < today:
+        days.append(btn("Next day ➡️", f"w:day:{day + timedelta(days=1)}:0"))
+    rows += [days, [HOME_BTN]]
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data.startswith("w:day:"), IsAdmin())
+async def cb_w_day(cb: CallbackQuery):
+    _, _, day, page = cb.data.split(":")
+    text, kb = await working_view(day, int(page))
     await edit(cb, text, kb)
     await cb.answer()
 
