@@ -226,7 +226,7 @@ async def flag(key: str) -> bool:
 # ───────────────────────── Link detection ─────────────────────────
 
 URL_RE = re.compile(
-    r"(?i)(?:\b(?:https?|tg)://|\b(?:t.me|telegram.me|telegram.dog)/)[^\s<>"']+"
+    r"(?i)(?:\b(?:https?|tg)://|\b(?:t.me|telegram.me|telegram.dog)/)[^\s<>\"']+"
 )
 _SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*://", re.I)
 
